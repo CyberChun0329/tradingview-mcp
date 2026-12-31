@@ -1,52 +1,29 @@
 /**
  * Core health/discovery/launch logic.
  */
-import { getClient, getTargetInfo, evaluate, CDP_HOST, CDP_PORT } from '../connection.js';
+import { getTargetInfo, evaluate, isChartTarget, listTargets, CDP_HOST, CDP_PORT } from '../connection.js';
 import { existsSync, cpSync, rmSync, readdirSync } from 'fs';
 import { execSync, spawn } from 'child_process';
-import { dirname, basename, join } from 'path';
+import { win32 } from 'node:path';
 
-// Best-effort git-pull update check: compare local HEAD to origin's default
-// branch on GitHub. Never throws — returns null on any failure (offline,
-// detached HEAD, not a git checkout) so it can't break the health check.
-let _updateCache = null;
-async function checkForUpdate() {
-  if (_updateCache && (Date.now() - _updateCache.at) < 3600_000) return _updateCache.value;
-  let value = null;
+export async function healthCheck({ _deps } = {}) {
   try {
-    const localSha = execSync('git rev-parse HEAD', { timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-    const remoteUrl = execSync('git config --get remote.origin.url', { timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-    const m = remoteUrl.match(/github\.com[:/](.+?)(?:\.git)?$/);
-    if (localSha && m) {
-      const repo = m[1];
-      const http = await import('https');
-      const remoteSha = await new Promise((resolve) => {
-        const req = http.get({
-          host: 'api.github.com', path: `/repos/${repo}/commits/HEAD`,
-          headers: { 'User-Agent': 'tradingview-mcp', Accept: 'application/vnd.github.sha' },
-        }, (res) => { let d = ''; res.on('data', (c) => d += c); res.on('end', () => resolve(res.statusCode === 200 ? d.trim() : null)); });
-        req.on('error', () => resolve(null));
-        req.setTimeout(3000, () => { req.destroy(); resolve(null); });
-      });
-      if (remoteSha) {
-        value = {
-          update_available: remoteSha !== localSha,
-          local_commit: localSha.slice(0, 8),
-          latest_commit: remoteSha.slice(0, 8),
-          ...(remoteSha !== localSha && { hint: 'Run the tv_update tool (or `tv update` CLI) to update, then restart the MCP server.' }),
-        };
-      }
-    }
-  } catch { /* best-effort */ }
-  _updateCache = { at: Date.now(), value };
-  return value;
+    return await readChartHealth(_deps);
+  } catch (err) {
+    const code = /^CDP_/.test(err.code) ? err.code : 'CDP_EVALUATE';
+    const hint = {
+      CDP_REFUSED: 'Check the configured CDP port. If Desktop is running normally, quit it normally before launching with debugging.',
+      CDP_TIMEOUT: 'The configured CDP endpoint timed out. Check the host and port.',
+      CDP_TARGET_LIST: 'Check that the configured endpoint serves a CDP target list.',
+      CDP_NO_CHART: 'Open a chart in TradingView Desktop and retry.',
+      CDP_ATTACH: 'The chart was found but attachment failed. Check whether the tab was closed.',
+    }[code] || 'Could not read the chart. Check whether it is still loading.';
+    return { success: false, code, cdp_connected: false, error: err.message, hint };
+  }
 }
 
-export async function healthCheck() {
-  await getClient();
-  const target = await getTargetInfo();
-
-  const state = await evaluate(`
+async function readChartHealth({ read = evaluate, targetInfo = getTargetInfo } = {}) {
+  const state = await read(`
     (function() {
       var result = { url: window.location.href, title: document.title };
       try {
@@ -54,7 +31,7 @@ export async function healthCheck() {
         result.symbol = chart.symbol();
         result.resolution = chart.resolution();
         result.chartType = chart.chartType();
-        result.apiAvailable = true;
+        result.apiAvailable = Boolean(result.symbol && result.resolution);
       } catch(e) {
         result.symbol = 'unknown';
         result.resolution = 'unknown';
@@ -66,19 +43,22 @@ export async function healthCheck() {
     })()
   `);
 
-  const update = await checkForUpdate();
+  const target = await targetInfo();
 
   return {
-    success: true,
+    success: state?.apiAvailable === true,
     cdp_connected: true,
     target_id: target.id,
-    target_url: target.url,
-    target_title: target.title,
+    target_url: state?.url || target.url,
+    target_title: state?.title || target.title,
     chart_symbol: state?.symbol || 'unknown',
     chart_resolution: state?.resolution || 'unknown',
     chart_type: state?.chartType ?? null,
     api_available: state?.apiAvailable ?? false,
-    ...(update && { update }),
+    ...(!state?.apiAvailable && {
+      code: 'CDP_CHART_NOT_READY', error: state?.apiError || 'Chart API unavailable.',
+      hint: 'Wait for the chart to finish loading. Verify Desktop compatibility if this persists.',
+    }),
   };
 }
 
@@ -203,6 +183,7 @@ const WINDOWS_APPS_RE = /\\WindowsApps\\/i;
 
 function _resolveLaunchDeps(deps) {
   return {
+    listTargets: deps?.listTargets || listTargets,
     spawn: deps?.spawn || spawn,
     execSync: deps?.execSync || execSync,
     existsSync: deps?.existsSync || existsSync,
@@ -265,6 +246,7 @@ async function _waitForCdp({ cdpPort, attempts, delay, probeCdp }) {
  * so copy the package into LOCALAPPDATA once per version and launch that.
  */
 function _copyMsixPackageLocal(tvPath, { cpSync, rmSync, readdirSync, existsSync }) {
+  const { dirname, basename, join } = win32;
   const srcDir = dirname(tvPath);
   const pkgName = basename(srcDir);
   const cacheRoot = join(process.env.LOCALAPPDATA || '', 'tradingview-mcp');
@@ -283,17 +265,64 @@ function _copyMsixPackageLocal(tvPath, { cpSync, rmSync, readdirSync, existsSync
   return dstExe;
 }
 
+// On macOS a second launch can be forwarded to a non-debug instance.
+// Only a refused connection permits starting a new app. Leave an occupied
+// port, a loading chart and unsaved work alone.
+async function macSession(port, deps) {
+  try {
+    const targets = await deps.listTargets(port);
+    if (targets.some(t => isChartTarget(t) && t.webSocketDebuggerUrl)) return { success: true, cdp_ready: true };
+    if (targets.some(isChartTarget)) return { success: false, code: 'CDP_ATTACH', error: 'Chart target has no debugger endpoint.' };
+    return { success: false, code: 'CDP_NO_CHART', error: 'CDP is responding but no TradingView chart was found. Check the port or open a chart.' };
+  } catch (err) {
+    if (err.cause?.code === 'ECONNREFUSED') return null;
+    const timedOut = err.name === 'TimeoutError' || err.cause?.code === 'ETIMEDOUT';
+    return { success: false, code: timedOut ? 'CDP_TIMEOUT' : 'CDP_TARGET_LIST', error: `Cannot verify CDP port ${port}: ${err.message}` };
+  }
+}
+
+function macRunning(deps) {
+  try {
+    deps.execSync('/usr/bin/pgrep -x TradingView', { timeout: 2000, stdio: 'ignore' });
+    return true;
+  } catch (err) {
+    if (err.status === 1) return false;
+    throw new Error('Cannot determine whether TradingView is running. No application was closed.');
+  }
+}
+
+async function launchMac(port, restart, deps) {
+  const address = { platform: 'darwin', cdp_port: port, cdp_url: `http://${CDP_HOST}:${port}` };
+  const existing = await macSession(port, deps);
+  if (existing) return { ...address, ...existing, reused: existing.success };
+  if (!['127.0.0.1', 'localhost'].includes(CDP_HOST)) {
+    return { ...address, success: false, code: 'CDP_REFUSED', error: 'Cannot launch a local app for a remote CDP host.' };
+  }
+  if (macRunning(deps)) {
+    if (!restart) return { ...address, success: false, code: 'CDP_RESTART_REQUIRED', error: 'TradingView is running without the requested CDP port. Quit normally and retry when ready.' };
+    deps.execSync(`/usr/bin/osascript -e 'tell application "TradingView" to quit'`, { timeout: 12000 });
+    for (let i = 0; i < 20 && macRunning(deps); i++) await deps.delay(250);
+    if (macRunning(deps)) throw new Error('TradingView is still running. Check for an unsaved work prompt.');
+  }
+  deps.execSync(`/usr/bin/open -a TradingView --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`, { timeout: 10000 });
+  let result;
+  for (let i = 0; i < 15; i++) {
+    await deps.delay(1000);
+    result = await macSession(port, deps);
+    if (result?.success) break;
+  }
+  return { ...address, reused: false, cdp_ready: false, ...(result ?? { success: false, code: 'CDP_TIMEOUT', error: 'TradingView launch requested but CDP did not respond. Check Desktop before retrying.' }) };
+}
+
 export async function launch({ port, kill_existing, _deps } = {}) {
   const deps = _resolveLaunchDeps(_deps);
-  const cdpPort = port || CDP_PORT;
-  const killFirst = kill_existing !== false;
-  const platform = process.platform;
+  const cdpPort = port ?? CDP_PORT;
+  if (!Number.isInteger(cdpPort) || cdpPort < 1 || cdpPort > 65535) throw new Error('Invalid CDP port (expected 1..65535).');
+  const killFirst = kill_existing === true;
+  const platform = _deps?.platform ?? process.platform;
+  if (platform === 'darwin') return launchMac(cdpPort, killFirst, deps);
 
   const pathMap = {
-    darwin: [
-      '/Applications/TradingView.app/Contents/MacOS/TradingView',
-      `${process.env.HOME}/Applications/TradingView.app/Contents/MacOS/TradingView`,
-    ],
     win32: [
       `${process.env.LOCALAPPDATA}\\TradingView\\TradingView.exe`,
       `${process.env.PROGRAMFILES}\\TradingView\\TradingView.exe`,
@@ -335,16 +364,6 @@ export async function launch({ port, kill_existing, _deps } = {}) {
     } catch { /* ignore */ }
   }
 
-  if (!tvPath && platform === 'darwin') {
-    try {
-      const found = deps.execSync('mdfind "kMDItemFSName == TradingView.app" | head -1', { timeout: 5000 }).toString().trim();
-      if (found) {
-        const candidate = `${found}/Contents/MacOS/TradingView`;
-        if (deps.existsSync(candidate)) tvPath = candidate;
-      }
-    } catch { /* ignore */ }
-  }
-
   if (!tvPath) {
     throw new Error(`TradingView not found on ${platform}. Searched: ${candidates.join(', ')}. Launch manually with: /path/to/TradingView --remote-debugging-port=${cdpPort}`);
   }
@@ -373,7 +392,7 @@ export async function launch({ port, kill_existing, _deps } = {}) {
       // Direct WindowsApps launch was blocked or CDP never bound — fall back to
       // a local copy of the package (see _copyMsixPackageLocal).
       const localExe = _copyMsixPackageLocal(tvPath, deps);
-      await killExisting();
+      if (killFirst) await killExisting();
       child = _spawnDetached(deps.spawn, localExe, cdpArgs);
       tvPath = localExe;
       usedLocalCopy = true;

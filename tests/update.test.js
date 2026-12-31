@@ -42,12 +42,12 @@ function gitDeps({ branch = 'main', dirty = '', remoteSha = OLD, ahead = 0, behi
 }
 
 describe('update() — guards', () => {
-  it('refuses non-git installs with a clone hint', async () => {
+  it('refuses non-git installs with a checkout hint', async () => {
     const { deps } = gitDeps();
     deps.existsSync = () => false;
     const r = await update({ _deps: deps });
     assert.equal(r.success, false);
-    assert.match(r.error, /git clone/);
+    assert.match(r.error, /checkout/);
   });
 
   it('refuses on a non-main branch', async () => {

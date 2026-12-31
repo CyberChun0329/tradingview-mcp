@@ -4,7 +4,7 @@
 
 If you discover a security vulnerability in this project, please report it responsibly.
 
-**Email:** Open a private security advisory via [GitHub Security Advisories](https://github.com/tradesdontlie/tradingview-mcp/security/advisories/new).
+Contact the maintainer of this private fork directly. Remove credentials and private scripts from any report.
 
 **Do not** open a public issue for security vulnerabilities.
 

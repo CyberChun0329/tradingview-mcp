@@ -1,6 +1,6 @@
 # TradingView MCP Bridge
 
-[![MCP Toplist](https://mcptoplist.com/badge/glama%2Ftradesdontlie%2Ftradingview-mcp.svg)](https://mcptoplist.com/server/glama%2Ftradesdontlie%2Ftradingview-mcp)
+Privately maintained fork. Develop on a separate branch and validate before replacing a working installation.
 
 Personal AI assistant for your TradingView Desktop charts. Connects Claude Code to your locally running TradingView app via Chrome DevTools Protocol for AI-assisted chart analysis, Pine Script development, and workflow automation.
 
@@ -11,21 +11,19 @@ Personal AI assistant for your TradingView Desktop charts. Connects Claude Code 
 > **Requires a valid TradingView subscription.** This tool does not bypass or circumvent any TradingView paywall or access control. It reads from and controls the TradingView Desktop app already running on your machine.
 
 > [!NOTE]
-> **All data processing occurs locally on your machine.** No TradingView data is transmitted, stored, or redistributed externally by this tool.
+> The bridge runs locally. Requested chart data or source can enter your MCP client. Online tools such as `pine_check` send source to TradingView. Use `pine_analyze` for offline static analysis.
 
 > [!CAUTION]
 > This tool accesses undocumented internal TradingView APIs via the Electron debug interface. These can change or break without notice in any TradingView update. Pin your TradingView Desktop version if stability matters to you.
 
-## How It Works (and why it's safe to run)
+## How It Works
 
-This tool does not connect to TradingView's servers, modify any TradingView files, or intercept any network traffic. It communicates exclusively with your locally running TradingView Desktop instance via Chrome DevTools Protocol (CDP) — a standard debugging interface built into all Chromium/Electron applications by Google, including VS Code, Slack, and Discord.
+The MCP server controls your local TradingView Desktop instance through Chrome DevTools Protocol (CDP). Tool discovery works with Desktop closed. Tools that control the chart need a live session.
 
 The debug port is disabled by default and must be explicitly enabled by you using a standard Chromium flag (`--remote-debugging-port=9222`). Nothing happens without that deliberate step.
 
 ## What This Tool Does Not Do
 
-- Connect to TradingView's servers or APIs
-- Store, transmit, or redistribute any market data
 - Work without a valid TradingView subscription and installed Desktop app
 - Bypass any TradingView paywall or access restriction
 - Execute real trades (chart interaction only)
@@ -70,22 +68,14 @@ Gives your AI assistant eyes and hands on your own chart:
 - **CLI access** — every MCP tool is also a `tv` CLI command, pipe-friendly with JSON output
 - **Launch TradingView** — auto-detect and launch with debug mode from any platform
 
-## Install with Claude Code
-
-Paste this into Claude Code and it will handle the rest:
-
-> Install the TradingView MCP server. Clone https://github.com/tradesdontlie/tradingview-mcp.git, run npm install, add it to my MCP config at ~/.claude/.mcp.json, and launch TradingView with the debug port. Then verify the connection with tv_health_check.
-
-Or follow the manual steps below.
-
 ## Quick Start
 
 ### 1. Install
 
 ```bash
-git clone https://github.com/tradesdontlie/tradingview-mcp.git
+git clone https://github.com/CyberChun0329/tradingview-mcp.git
 cd tradingview-mcp
-npm install
+npm ci --ignore-scripts
 ```
 
 ### 2. Launch TradingView with CDP
@@ -96,6 +86,12 @@ TradingView Desktop must be running with Chrome DevTools Protocol enabled on por
 ```bash
 ./scripts/launch_tv_debug_mac.sh
 ```
+
+On macOS, `tv launch` and `tv_launch` reuse a chart already available on the configured port.
+If Desktop is running without that port, `CDP_RESTART_REQUIRED` leaves the window alone.
+Quit normally when ready and retry. Only request `kill_existing: true` with permission to interrupt work.
+On Mac this requests a normal quit and stops if the app stays open. Run `tv status`
+or `tv_health_check` to verify that the chart API is ready. Neither checks GitHub for updates.
 
 **Windows:**
 ```bash
@@ -341,11 +337,14 @@ The key flag: `--remote-debugging-port=9222`
 ## Testing
 
 ```bash
-# Requires TradingView running with --remote-debugging-port=9222
+# Offline, including simulated desktop launches and connection failures
 npm test
+npm run lint
 ```
 
-29 tests covering: Pine Script static analysis, server-side compilation, and CLI routing.
+Run `npm run test:online` only to send sample scripts to TradingView's compiler.
+`npm run test:e2e` uses a live Desktop and can change the chart and editor. Use an isolated test session with permission.
+`npm run test:all` includes both. Ordinary unit tests run neither.
 
 ## Architecture
 

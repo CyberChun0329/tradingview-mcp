@@ -50,76 +50,80 @@ export function requireFinite(value, name) {
   return n;
 }
 
-export async function getClient() {
-  if (client) {
+let connecting;
+
+export async function getClient(deps) {
+  const cached = client;
+  if (cached) {
     try {
-      // Quick liveness check
-      await client.Runtime.evaluate({ expression: '1', returnByValue: true });
-      return client;
+      await cached.Runtime.evaluate({ expression: '1', returnByValue: true });
+      if (cached === client) return cached;
     } catch {
-      client = null;
-      targetInfo = null;
+      if (cached === client) await disconnect();
     }
   }
-  return connect();
+  // Concurrent reads during startup should share one socket.
+  return client || (connecting ??= connect(null, deps).finally(() => { connecting = null; }));
 }
 
-export async function connect(targetId = null) {
-  let lastError;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+export function isChartTarget(target) {
+  if (target?.type !== 'page' || !target.id) return false;
+  try {
+    const url = new URL(target.url);
+    return /^https?:$/.test(url.protocol) && /(^|\.)tradingview\.com$/i.test(url.hostname)
+      && /^\/chart(?:\/|$)/i.test(url.pathname);
+  } catch { return false; }
+}
+
+export async function listTargets(port = CDP_PORT) {
+  const url = `http://${CDP_HOST}:${port}/json/list`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+  if (!resp.ok) throw new Error(`CDP target list returned HTTP ${resp.status}`);
+  const targets = await resp.json();
+  if (!Array.isArray(targets)) throw new Error('Invalid CDP target list');
+  return targets;
+}
+
+export async function connect(targetId = null, { open = CDP, delay = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    let socket;
+    let code = 'CDP_TARGET_LIST';
     try {
-      const target = targetId ? await findTargetById(targetId) : await findChartTarget();
+      const targets = await listTargets();
+      const target = targetId ? targets.find(t => t.id === targetId) : targets.find(isChartTarget);
       if (!target) {
-        throw new Error(targetId
-          ? `CDP target ${targetId} not found — is the tab still open?`
-          : 'No TradingView chart target found. Is TradingView open with a chart?');
+        code = 'CDP_NO_CHART';
+        throw new Error(targetId ? 'Requested tab is no longer available.' : 'Open a TradingView chart tab.');
       }
+
+      code = 'CDP_ATTACH';
+      socket = await open({ host: CDP_HOST, port: CDP_PORT, target: target.id });
+      await socket.Runtime.enable();
+      await socket.Page.enable();
+      await socket.DOM.enable();
+      client = socket;
       targetInfo = target;
-      client = await CDP({ host: CDP_HOST, port: CDP_PORT, target: target.id });
-
-      // Enable required domains
-      await client.Runtime.enable();
-      await client.Page.enable();
-      await client.DOM.enable();
-
-      return client;
+      return socket;
     } catch (err) {
-      lastError = err;
-      const delay = Math.min(BASE_DELAY * Math.pow(2, attempt), 30000);
-      await new Promise(r => setTimeout(r, delay));
+      if (socket) await socket.close().catch(() => {});
+      if (attempt < MAX_RETRIES) {
+        await delay(BASE_DELAY * 2 ** (attempt - 1));
+        continue;
+      }
+      const reason = err.cause?.code || err.name;
+      if (code === 'CDP_TARGET_LIST') {
+        if (reason === 'ECONNREFUSED') code = 'CDP_REFUSED';
+        if (reason === 'TimeoutError' || reason === 'ETIMEDOUT') code = 'CDP_TIMEOUT';
+      }
+      const detail = err.cause?.code || err.message;
+      throw Object.assign(new Error(`CDP ${CDP_HOST}:${CDP_PORT} failed after ${attempt} attempts: ${detail}`), { code });
     }
   }
-  throw new Error(`CDP connection failed after ${MAX_RETRIES} attempts: ${lastError?.message}`);
 }
 
-/**
- * Re-attach the cached CDP client to a specific target id.
- * Used by tab_switch so subsequent reads (chart_get_state, data_get_*,
- * quote_get, screenshots) follow the activated tab instead of staying
- * glued to the target picked at first connect.
- */
 export async function reconnectTo(targetId) {
-  if (client) {
-    try { await client.close(); } catch { /* already gone */ }
-    client = null;
-    targetInfo = null;
-  }
+  await disconnect();
   return connect(targetId);
-}
-
-async function findChartTarget() {
-  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
-  const targets = await resp.json();
-  // Prefer targets with tradingview.com/chart in the URL
-  return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
-    || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
-    || null;
-}
-
-async function findTargetById(id) {
-  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
-  const targets = await resp.json();
-  return targets.find(t => t.id === id) || null;
 }
 
 export async function getTargetInfo() {
@@ -151,11 +155,10 @@ export async function evaluateAsync(expression) {
 }
 
 export async function disconnect() {
-  if (client) {
-    try { await client.close(); } catch {}
-    client = null;
-    targetInfo = null;
-  }
+  const old = client;
+  client = null;
+  targetInfo = null;
+  if (old) await old.close().catch(() => {});
 }
 
 // --- Direct API path helpers ---

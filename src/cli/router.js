@@ -131,6 +131,10 @@ export async function run(argv) {
 async function execute(handler, values, positionals) {
   try {
     const result = await handler(values, positionals);
+    if (result?.success === false && /^CDP_/.test(result.code)) {
+      console.error(JSON.stringify(result, null, 2));
+      process.exit(2);
+    }
     console.log(JSON.stringify(result, null, 2));
     process.exit(0);
   } catch (err) {

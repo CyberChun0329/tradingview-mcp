@@ -2,7 +2,7 @@
  * Comprehensive E2E tests for all 70 TradingView MCP tools.
  * Requires TradingView Desktop running with --remote-debugging-port=9222
  *
- * Run: node --test tests/e2e.test.js
+ * Run: npm run test:e2e (changes the live desktop session)
  *
  * Coverage: 70+ tests across 12 tool modules
  * - Health & Connection (4 tools)

@@ -5,9 +5,9 @@ This file is a step-by-step guide for Claude Code (or any LLM agent) to install 
 ## Step 1: Clone and Install
 
 ```bash
-git clone https://github.com/tradesdontlie/tradingview-mcp.git ~/tradingview-mcp
+git clone https://github.com/CyberChun0329/tradingview-mcp.git ~/tradingview-mcp
 cd ~/tradingview-mcp
-npm install
+npm ci --ignore-scripts
 ```
 
 If the user specifies a different install path, use that instead of `~/tradingview-mcp`.
@@ -42,7 +42,7 @@ After the MCP server is connected, use the `tv_launch` tool — it auto-detects 
 
 Mac:
 ```bash
-/Applications/TradingView.app/Contents/MacOS/TradingView --remote-debugging-port=9222
+./scripts/launch_tv_debug_mac.sh
 ```
 
 Windows:
@@ -114,7 +114,9 @@ Then `tv status`, `tv quote`, `tv pine compile`, etc. work from anywhere.
 
 | Problem | Solution |
 |---------|----------|
-| `cdp_connected: false` | Launch TradingView with `--remote-debugging-port=9222` |
+| `CDP_REFUSED` or `CDP_RESTART_REQUIRED` | Check the configured port. If Desktop is already running on Mac, quit normally when ready before trying the launcher. |
+| `CDP_NO_CHART` or `CDP_CHART_NOT_READY` | Open or wait for a chart, then retry the health check. |
+| `CDP_TIMEOUT`, `CDP_TARGET_LIST` or `CDP_ATTACH` | Check the endpoint and chart tab. Do not terminate a process to free the port. |
 | Windows: "Access is denied" launching from `WindowsApps` | Use `tv_launch` (auto copy-fallback) or the manual copy snippet in Step 3 — never `icacls` on WindowsApps |
 | `ECONNREFUSED` | TradingView isn't running or port 9222 is blocked |
 | MCP server not showing in Claude Code | Check `~/.claude/.mcp.json` syntax, restart Claude Code |

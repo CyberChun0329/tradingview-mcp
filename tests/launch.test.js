@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import { launch } from '../src/core/health.js';
 
 const MSIX_EXE = 'C:\\Program Files\\WindowsApps\\TradingView.Desktop_3.1.0.7818_x64__n534cwy3pjxzj\\TradingView.exe';
-const LOCAL_COPY_EXE = `${process.env.LOCALAPPDATA || ''}\\tradingview-mcp\\TradingView.Desktop_3.1.0.7818_x64__n534cwy3pjxzj\\TradingView.exe`;
+const LOCAL_COPY_EXE = `${process.env.LOCALAPPDATA ? process.env.LOCALAPPDATA + '\\' : ''}tradingview-mcp\\TradingView.Desktop_3.1.0.7818_x64__n534cwy3pjxzj\\TradingView.exe`;
 const CDP_VERSION = JSON.stringify({ Browser: 'Chrome/140', 'User-Agent': 'TVDesktop/3.1.0' });
 
 // ── Mock helpers ─────────────────────────────────────────────────────────
@@ -32,6 +32,7 @@ function mockChild({ failWith } = {}) {
 function msixDeps({ spawnFailures = [], cdpBindsFor = [], copyExists = false } = {}) {
   const state = { spawned: [], copies: [], removed: [], killed: 0, cdpUp: false };
   const deps = {
+    platform: 'win32',
     existsSync: (p) => {
       if (p === MSIX_EXE) return true;
       if (p.includes('tradingview-mcp')) return copyExists || state.copies.length > 0;
@@ -59,10 +60,7 @@ function msixDeps({ spawnFailures = [], cdpBindsFor = [], copyExists = false } =
   return { deps, state };
 }
 
-// launch() only takes the MSIX code path on win32; skip elsewhere.
-const onWindows = process.platform === 'win32';
-
-describe('launch() — MSIX WindowsApps handling', { skip: !onWindows }, () => {
+describe('launch() — MSIX WindowsApps handling', () => {
   it('direct WindowsApps spawn that binds CDP does not copy', async () => {
     const { deps, state } = msixDeps({ cdpBindsFor: ['WindowsApps'] });
     const result = await launch({ _deps: deps });
@@ -84,8 +82,7 @@ describe('launch() — MSIX WindowsApps handling', { skip: !onWindows }, () => {
     // stale cached version of another release is cleaned up first
     assert.equal(state.removed.length, 1);
     assert.match(state.removed[0], /3\.0\.0\.7652/);
-    // the CDP-less direct instance is killed before relaunching from the copy
-    assert.ok(state.killed >= 2);
+    assert.equal(state.killed, 0);
   });
 
   it('CDP never binding on direct spawn falls back to local copy', async () => {
@@ -116,11 +113,15 @@ describe('launch() — MSIX WindowsApps handling', { skip: !onWindows }, () => {
   });
 });
 
-describe('launch() — classic install path', { skip: !onWindows }, () => {
-  it('launches classic LOCALAPPDATA install without MSIX logic', async () => {
+describe('launch() — classic install path', () => {
+  it('launches classic LOCALAPPDATA install without MSIX logic', async t => {
+    const old = process.env.LOCALAPPDATA;
+    t.after(() => { if (old === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = old; });
+    process.env.LOCALAPPDATA = 'C:\\Users\\test\\AppData\\Local';
     const classicExe = `${process.env.LOCALAPPDATA}\\TradingView\\TradingView.exe`;
     const state = { spawned: [], cdpUp: false };
     const deps = {
+      platform: 'win32',
       existsSync: (p) => p === classicExe,
       execSync: (cmd) => { if (cmd.includes('taskkill')) return ''; throw new Error(`unexpected: ${cmd}`); },
       spawn: (exe) => { state.spawned.push(exe); state.cdpUp = true; return mockChild(); },
@@ -139,6 +140,7 @@ describe('launch() — classic install path', { skip: !onWindows }, () => {
 
   it('throws a helpful error when TradingView is not found', async () => {
     const deps = {
+      platform: 'win32',
       existsSync: () => false,
       execSync: () => { throw new Error('not found'); },
       spawn: () => { throw new Error('should not spawn'); },
@@ -146,5 +148,82 @@ describe('launch() — classic install path', { skip: !onWindows }, () => {
       delay: async () => {}, probeCdp: async () => null,
     };
     await assert.rejects(() => launch({ _deps: deps }), /TradingView not found/);
+  });
+});
+
+describe('launch() — macOS', () => {
+  const chart = { id: 'a', type: 'page', url: 'https://www.tradingview.com/chart/abc/', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/a' };
+  function mac({ running = false, targets, cancel = false, ready = true } = {}) {
+    const commands = [];
+    const deps = {
+      platform: 'darwin', delay: async () => {},
+      listTargets: async () => {
+        if (targets) return targets;
+        throw new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+      },
+      execSync(cmd) {
+        if (cmd.startsWith('/usr/bin/pgrep')) {
+          if (!running) throw Object.assign(new Error(), { status: 1 });
+          return '123';
+        }
+        commands.push(cmd);
+        if (cmd.startsWith('/usr/bin/osascript')) running = cancel;
+        else if (cmd.startsWith('/usr/bin/open') && ready) targets = [chart];
+      },
+    };
+    return { commands, run: options => launch({ ...options, _deps: deps }) };
+  }
+
+  it('reuses a ready chart without spawning or quitting', async () => {
+    const { commands, run } = mac({ running: true, targets: [chart] });
+    assert.equal((await run()).reused, true);
+    assert.deepEqual(commands, []);
+  });
+
+  it('keeps an ordinary session open until explicitly allowed to restart', async () => {
+    const { commands, run } = mac({ running: true });
+    for (const kill_existing of [undefined, false, 'false']) {
+      assert.equal((await run({ kill_existing })).code, 'CDP_RESTART_REQUIRED');
+      assert.deepEqual(commands, []);
+    }
+    const result = await run({ kill_existing: true, port: 9233 });
+    assert.equal(result.cdp_ready, true);
+    assert.equal(commands.length, 2);
+    assert.match(commands[0], /osascript.*to quit/);
+    assert.match(commands[1], /open .*--remote-debugging-address=127\.0\.0\.1 --remote-debugging-port=9233$/);
+  });
+
+  it('stops if a normal quit is cancelled or awaiting input', async () => {
+    const { commands, run } = mac({ running: true, cancel: true });
+    await assert.rejects(run({ kill_existing: true }), /still running/);
+    assert.equal(commands.length, 1);
+    assert.match(commands[0], /osascript/);
+  });
+
+  it('never replaces a responding endpoint without a chart', async () => {
+    const { commands, run } = mac({ targets: [] });
+    assert.equal((await run({ kill_existing: true })).code, 'CDP_NO_CHART');
+    assert.deepEqual(commands, []);
+  });
+
+  it('leaves a chart without a debugger endpoint alone', async () => {
+    const { commands, run } = mac({ targets: [{ ...chart, webSocketDebuggerUrl: undefined }] });
+    assert.equal((await run()).code, 'CDP_ATTACH');
+    assert.deepEqual(commands, []);
+  });
+
+  it('does not report success on an unresponsive launch', async () => {
+    const { commands, run } = mac({ ready: false });
+    const result = await run();
+    assert.equal(commands.length, 1);
+    assert.equal(result.cdp_ready, false);
+    assert.equal(result.success, false);
+    assert.equal(result.code, 'CDP_TIMEOUT');
+  });
+
+  it('validates the port before invoking any command', async () => {
+    const { commands, run } = mac();
+    for (const port of [0, -1, 65536, 1.5, NaN, '9222']) await assert.rejects(run({ port }), /Invalid CDP port/);
+    assert.deepEqual(commands, []);
   });
 });
