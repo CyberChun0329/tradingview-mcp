@@ -1,8 +1,17 @@
 # TradingView MCP Bridge
 
-Privately maintained fork. Develop on a separate branch and validate before replacing a working installation.
+**English** · [简体中文](README.zh-CN.md)
 
-Personal AI assistant for your TradingView Desktop charts. Connects Claude Code to your locally running TradingView app via Chrome DevTools Protocol for AI-assisted chart analysis, Pine Script development, and workflow automation.
+[Setup guide](SETUP_GUIDE.md) · [Changelog](CHANGELOG.md) · [Tool reference](#tool-reference) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+Connect an MCP client such as Claude Code to TradingView Desktop on your machine. Read charts, work on Pine Script and control the desktop interface through the Chrome DevTools Protocol (CDP). The CLI shares the same core implementation.
+
+This fork continues the work of `tradesdontlie/tradingview-mcp`. The original commit history is preserved. See the [changelog](CHANGELOG.md) for the baseline, release checks and comparisons.
+
+| Release | Highlights |
+|---|---|
+| [v1.2.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.2.0) | Verify Pine source and confirm the resulting study on the chart. |
+| [v1.1.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.1.0) | Reuse macOS chart sessions and run offline tests by default. |
 
 > [!WARNING]
 > **This tool is not affiliated with, endorsed by, or associated with TradingView Inc.** It interacts with your locally running TradingView Desktop application via Chrome DevTools Protocol. Review the [Disclaimer](#disclaimer) before use.
@@ -49,7 +58,7 @@ See [RESEARCH.md](RESEARCH.md) for open questions, findings, and related work.
 
 - **TradingView Desktop app** (paid subscription required for real-time data)
 - **Node.js 18+**
-- **Claude Code** with MCP support (for MCP tools) or any terminal (for CLI)
+- An MCP client such as **Claude Code**, or a terminal for the CLI
 - **macOS, Windows, or Linux**
 
 ## What It Does
@@ -65,7 +74,7 @@ Gives your AI assistant eyes and hands on your own chart:
 - **Screenshots** — capture chart state for AI visual analysis
 - **Multi-pane layouts** — set up 2x2, 3x1, etc. grids with different symbols per pane
 - **Monitor your chart** — stream JSONL from your locally running chart for local monitoring scripts
-- **CLI access** — every MCP tool is also a `tv` CLI command, pipe-friendly with JSON output
+- **CLI access** — run common tasks with `tv` and pipe JSON output to other tools
 - **Launch TradingView** — auto-detect and launch with debug mode from any platform
 
 ## Quick Start
@@ -80,40 +89,21 @@ npm ci --ignore-scripts
 
 ### 2. Launch TradingView with CDP
 
-TradingView Desktop must be running with Chrome DevTools Protocol enabled on port 9222.
+From the repository root, check for a working local chart first. Launch Desktop only if needed.
 
-**Mac:**
-```bash
-./scripts/launch_tv_debug_mac.sh
+```sh
+node src/cli/index.js status
+node src/cli/index.js launch
+node src/cli/index.js status
 ```
 
-On macOS, `tv launch` and `tv_launch` reuse a chart already available on the configured port.
-If Desktop is running without that port, `CDP_RESTART_REQUIRED` leaves the window alone.
-Quit normally when ready and retry. Only request `kill_existing: true` with permission to interrupt work.
-On Mac this requests a normal quit and stops if the app stays open. Run `tv status`
-or `tv_health_check` to verify that the chart API is ready. Neither checks GitHub for updates.
+The MCP equivalents are `tv_health_check` and `tv_launch`. On macOS the launcher reuses a working chart. If Desktop is already open without the debugging port, `CDP_RESTART_REQUIRED` leaves the window open. Quit normally when ready. Request a restart only with permission to interrupt the session.
 
-**Windows:**
-```bash
-scripts\launch_tv_debug.bat
-```
-
-**Linux:**
-```bash
-./scripts/launch_tv_debug_linux.sh
-```
-
-**Or launch manually on any platform:**
-```bash
-/path/to/TradingView --remote-debugging-port=9222
-```
-
-**Or use the MCP tool** (auto-detects your install):
-> "Use tv_launch to start TradingView in debug mode"
+See the [setup guide](SETUP_GUIDE.md) for platform details. The standalone Windows and Linux launch scripts can terminate an existing Desktop process.
 
 ### 3. Add to Claude Code
 
-Add to your Claude Code MCP config (`~/.claude/.mcp.json` or project `.mcp.json`):
+Merge this entry into your project's `.mcp.json`, keeping any existing servers.
 
 ```json
 {
@@ -130,18 +120,18 @@ Replace `/path/to/tradingview-mcp` with your actual path.
 
 ### 4. Verify
 
-Ask Claude: *"Use tv_health_check to verify TradingView is connected"*
+Reload the MCP connection and call `tv_health_check`. Look for `success`, `cdp_connected` and `api_available` set to `true`.
 
 ## CLI
 
-Every MCP tool is also accessible as a `tv` CLI command. All output is JSON for piping with `jq`.
+Use `tv --help` to list CLI commands. Regular commands return JSON. Streaming commands emit JSONL.
 
 ```bash
 # Install globally (optional)
 npm link
 
 # Or run directly
-node src/cli/index.js <command>
+node src/cli/index.js --help
 ```
 
 ### Quick Examples
@@ -154,20 +144,20 @@ tv ohlcv --summary                 # price summary
 tv screenshot -r chart             # capture chart
 tv pine compile                    # compile Pine Script
 tv pane layout 2x2                 # 4-chart grid
-tv pane symbol 1 ES1!              # set pane symbol
+tv pane symbol 1 'ES1!'            # set pane symbol
 tv stream quote | jq '.close'      # monitor price changes
 ```
 
-### All Commands
+### Command groups
 
 ```
 tv status / launch / state / symbol / timeframe / type / info / search
 tv quote / ohlcv / values
 tv data lines/labels/tables/boxes/strategy/trades/equity/depth/indicator
-tv pine get/set/compile/analyze/check/save/new/open/list/errors/console
+tv pine get/set/compile/raw-compile/analyze/check/save/new/open/list/errors/console
 tv draw shape/list/get/remove/clear
 tv alert list/create/delete
-tv watchlist get/add
+tv watchlist get/add/add-bulk/remove
 tv indicator add/remove/toggle/set/get
 tv layout list/switch
 tv pane list/layout/focus/symbol
@@ -180,9 +170,7 @@ tv screenshot / discover / ui-state / range / scroll
 
 ## Streaming
 
-The `tv stream` commands poll your locally running TradingView Desktop instance at regular intervals via Chrome DevTools Protocol on localhost.
-
-No connection is made to TradingView's servers. All data stays on your machine.
+The `tv stream` commands poll Desktop over local CDP and write changes to stdout. Check where you send that output. Other commands, including `pine_check` and `symbol_search`, make online requests.
 
 > [!WARNING]
 > Programmatic consumption of TradingView data may conflict with their Terms of Use regardless of the data source. You are solely responsible for ensuring your usage complies.
@@ -198,7 +186,7 @@ tv stream all                            # all panes at once (multi-symbol)
 
 ## How Claude Knows Which Tool to Use
 
-Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project. It contains a complete decision tree:
+Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project. It includes examples of how to choose tools for common tasks.
 
 | You say... | Claude uses... |
 |------------|---------------|
@@ -213,7 +201,9 @@ Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project
 | "Draw a level at 24500" | `draw_shape` (horizontal_line) |
 | "Take a screenshot" | `capture_screenshot` |
 
-## Tool Reference (78 MCP tools)
+## Tool reference
+
+The server registers 84 tools. Use the MCP client’s tool list for each input schema.
 
 ### Chart Reading
 
@@ -222,7 +212,10 @@ Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project
 | `chart_get_state` | First call — get symbol, timeframe, all indicator names + IDs | ~500B |
 | `data_get_study_values` | Read current RSI, MACD, BB, EMA values from all indicators | ~500B |
 | `quote_get` | Get latest price, OHLC, volume | ~200B |
-| `data_get_ohlcv` | Get price bars. **Use `summary: true`** for compact stats | 500B (summary) / 8KB (100 bars) |
+| `data_get_ohlcv` | Get price bars. Use `summary: true` for compact stats | 500B (summary) / 8KB (100 bars) |
+| `depth_get` | Read the open depth panel | Varies |
+| `data_get_indicator` | Read one study by entity ID | Varies |
+| `data_get_strategy_results` / `data_get_trades` / `data_get_equity` | Read strategy results, simulated trades and equity | Varies |
 
 ### Custom Indicator Data (Pine Drawings)
 
@@ -235,7 +228,7 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 | `data_get_pine_tables` | Read data tables (session stats, analytics dashboards) | ~1-4KB |
 | `data_get_pine_boxes` | Read price zones / ranges as {high, low} pairs | ~1-2KB |
 
-**Always use `study_filter`** to target a specific indicator: `study_filter: "Profiler"`.
+For a specific indicator, pass a name filter such as `study_filter: "Profiler"`.
 
 ### Chart Control
 
@@ -246,7 +239,8 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 | `chart_set_type` | Change style (Candles, HeikinAshi, Line, Area, Renko) |
 | `chart_manage_indicator` | Add/remove indicators. **Use full names**: "Relative Strength Index" not "RSI" |
 | `chart_scroll_to_date` | Jump to a date (ISO: "2025-01-15") |
-| `chart_set_visible_range` | Zoom to exact range (unix timestamps) |
+| `chart_get_visible_range` / `chart_set_visible_range` | Inspect or set the visible range with Unix timestamps |
+| `indicator_search` / `indicator_add` | Find an indicator in the dialog or add a search result |
 | `symbol_info` / `symbol_search` | Symbol metadata and search |
 | `indicator_set_inputs` / `indicator_toggle_visibility` | Change indicator settings, show/hide |
 
@@ -316,7 +310,7 @@ Offline tests simulate these cases. A successful tool handshake alone cannot ver
 | `replay_start` | Enter replay at a date |
 | `replay_step` | Advance one bar |
 | `replay_autoplay` | Auto-advance (set speed in ms) |
-| `replay_trade` | Buy/sell/close positions |
+| `replay_trade` | Simulate buying, selling or closing a position in Replay |
 | `replay_status` | Check position, P&L, date |
 | `replay_stop` | Return to realtime |
 
@@ -325,14 +319,17 @@ Offline tests simulate these cases. A successful tool handshake alone cannot ver
 | Tool | What it does |
 |------|-------------|
 | `draw_shape` | Draw horizontal_line, trend_line, rectangle, text |
-| `draw_list` / `draw_remove_one` / `draw_clear` | Manage drawings |
+| `draw_list` / `draw_get_properties` / `draw_remove_one` / `draw_clear` | Manage drawings |
 | `alert_create` / `alert_list` / `alert_delete` | Manage price alerts |
 | `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester) |
 | `batch_run` | Run action across multiple symbols/timeframes |
-| `watchlist_get` / `watchlist_add` | Read/modify watchlist |
-| `layout_list` / `layout_switch` | Manage saved layouts |
-| `ui_open_panel` / `ui_click` / `ui_evaluate` | UI automation |
-| `tv_launch` / `tv_health_check` / `tv_discover` | Connection management |
+| `watchlist_get` / `watchlist_add` / `watchlist_add_bulk` / `watchlist_remove` | Read/modify watchlist |
+| `layout_list` / `layout_new` / `layout_switch` | Manage saved layouts |
+| `ui_open_panel` / `ui_fullscreen` / `ui_find_element` | Manage panels and find controls |
+| `ui_click` / `ui_mouse_click` / `ui_hover` / `ui_scroll` | Interact with the desktop interface |
+| `ui_keyboard` / `ui_type_text` / `ui_evaluate` | Send input or run JavaScript in the page |
+| `tv_launch` / `tv_health_check` / `tv_discover` / `tv_ui_state` | Check the connection, available APIs and desktop UI |
+| `tv_update` | Explicitly update an eligible installation from its Git remote |
 
 ## Context Management
 
@@ -346,12 +343,12 @@ Tools return compact output by default to minimize context usage. For a typical 
 | Pine boxes | Deduplicated {high, low} zones only |
 | OHLCV summary mode | Stats + last 5 bars instead of all bars |
 | Indicator inputs | Encrypted/encoded blobs auto-filtered |
-| `verbose: true` | Pass on any pine tool to get raw data with IDs/colors when needed |
+| `verbose: true` | Request raw details for Pine lines, labels or boxes |
 | `study_filter` | Target one indicator instead of scanning all |
 
 ## Finding TradingView on Your System
 
-Launch scripts and `tv_launch` auto-detect TradingView. If auto-detection fails:
+If `tv_launch` cannot find TradingView, check these common locations.
 
 | Platform | Common Locations |
 |----------|-----------------|
@@ -359,7 +356,7 @@ Launch scripts and `tv_launch` auto-detect TradingView. If auto-detection fails:
 | **Windows** | `%LOCALAPPDATA%\TradingView\TradingView.exe`, `%PROGRAMFILES%\WindowsApps\TradingView*\TradingView.exe` |
 | **Linux** | `/opt/TradingView/tradingview`, `~/.local/share/TradingView/TradingView`, `/snap/tradingview/current/tradingview` |
 
-The key flag: `--remote-debugging-port=9222`
+The default debugging flag is `--remote-debugging-port=9222`.
 
 ## Testing
 
@@ -379,12 +376,14 @@ Run `npm run test:online` only to send sample scripts to TradingView's compiler.
 Claude Code  ←→  MCP Server (stdio)  ←→  CDP (port 9222)  ←→  TradingView Desktop (Electron)
 ```
 
-- **Transport**: MCP over stdio (84 tools) + CLI (`tv` command, 30 commands with 66 subcommands)
-- **Connection**: Chrome DevTools Protocol on localhost:9222
-- **Streaming**: Poll-and-diff loop with deduplication, JSONL output to stdout
-- **No dependencies** beyond `@modelcontextprotocol/sdk` and `chrome-remote-interface`
+- The server exposes 84 tools over stdio and shares core functions with the `tv` CLI.
+- The bridge uses Chrome DevTools Protocol on `localhost:9222`.
+- The streaming loop removes duplicate observations and writes JSONL to stdout.
+- The direct runtime dependencies are `@modelcontextprotocol/sdk` and `chrome-remote-interface`.
 
 ## Attributions
+
+This fork retains the commit history and [MIT license](LICENSE) from `tradesdontlie/tradingview-mcp`. The [changelog](CHANGELOG.md) separates that history from subsequent releases.
 
 This project is not affiliated with, endorsed by, or associated with:
 - **TradingView Inc.** — TradingView is a trademark of TradingView Inc.
@@ -396,7 +395,7 @@ This tool is an independent MCP server that connects to Claude Code via the stan
 
 This project is provided **for personal, educational, and research purposes only**.
 
-**How this tool works:** This tool uses Chrome DevTools Protocol (CDP), the standard debugging interface built into Chromium-based applications. It does not reverse engineer any proprietary TradingView protocol, connect to TradingView's servers, or bypass any access controls. The debug port must be explicitly enabled by the user via a standard Chromium command-line flag (`--remote-debugging-port=9222`).
+**How this tool works:** This tool uses Chrome DevTools Protocol (CDP), the standard debugging interface built into Chromium-based applications. The chart connection uses local CDP. Online features such as `pine_check` and `symbol_search` send requests to TradingView. Review the input before using them. The debug port must be explicitly enabled by the user via a standard Chromium command-line flag (`--remote-debugging-port=9222`).
 
 By using this software, you acknowledge and agree that:
 
@@ -408,7 +407,7 @@ By using this software, you acknowledge and agree that:
    - Circumventing TradingView's access controls or subscription restrictions
    - Performing automated trading or algorithmic decision-making using extracted data
    - Violating the intellectual property rights of Pine Script indicator authors
-   - Connecting to TradingView's servers or infrastructure (all access is via the locally running Desktop app)
+   - Using the chart bridge to collect data directly from TradingView servers or infrastructure
 5. The streaming functionality monitors your locally running TradingView Desktop instance only. It does not connect to TradingView's servers or extract data from TradingView's infrastructure.
 6. Market data accessed through this tool remains subject to exchange and data provider licensing terms. **Do not redistribute, store, or commercially exploit any data obtained through this tool.**
 7. This tool accesses internal, undocumented TradingView application interfaces that may change or break at any time without notice.

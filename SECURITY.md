@@ -1,10 +1,12 @@
 # Security Policy
 
+**English** · [简体中文](SECURITY.zh-CN.md) · [README](README.md)
+
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in this project, please report it responsibly.
 
-Contact the maintainer of this private fork directly. Remove credentials and private scripts from any report.
+Contact the maintainer of this fork directly. Remove credentials and private scripts from any report.
 
 **Do not** open a public issue for security vulnerabilities.
 

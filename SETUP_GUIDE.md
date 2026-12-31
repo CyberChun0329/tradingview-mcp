@@ -1,131 +1,67 @@
-# Setup Guide for Claude Code
+# Setup guide
 
-This file is a step-by-step guide for Claude Code (or any LLM agent) to install and configure the TradingView MCP server. If a user asks you to install or set up this project, follow these steps exactly.
+**English** · [简体中文](SETUP_GUIDE.zh-CN.md) · [README](README.md) · [Changelog](CHANGELOG.md)
 
-## Step 1: Clone and Install
+You need Node.js 18 or later, npm, Git and a local installation of TradingView Desktop. The MCP server can list tools while Desktop is closed. Reading a chart requires a working local connection.
 
-```bash
-git clone https://github.com/CyberChun0329/tradingview-mcp.git ~/tradingview-mcp
-cd ~/tradingview-mcp
+## 1. Install from the maintained repository
+
+```sh
+git clone https://github.com/CyberChun0329/tradingview-mcp.git
+cd tradingview-mcp
 npm ci --ignore-scripts
 ```
 
-If the user specifies a different install path, use that instead of `~/tradingview-mcp`.
+Use a directory you control. For a reproducible release, check out its tag before running `npm ci`. For example, use `git switch --detach v1.2.0` in a new clone. Keep any working installation separate.
 
-## Step 2: Add to MCP Config
+## 2. Register the local server
 
-Add the server to the user's Claude Code MCP configuration. The config file is at `~/.claude/.mcp.json` (global) or `.mcp.json` (project-level).
+Set the command to `node` and pass the absolute path to `src/server.js` as its only argument. For a Claude Code project, merge the following entry into `.mcp.json`. Keep any other servers already configured.
 
 ```json
 {
   "mcpServers": {
     "tradingview": {
       "command": "node",
-      "args": ["<INSTALL_PATH>/src/server.js"]
+      "args": ["/absolute/path/to/tradingview-mcp/src/server.js"]
     }
   }
 }
 ```
 
-Replace `<INSTALL_PATH>` with the actual path where the repo was cloned (e.g., `/Users/username/tradingview-mcp`).
+Replace the example path. On Windows, use forward slashes or escape each backslash in JSON. Reload the MCP connection in your client. If the server is missing, verify the paths to Node and the script first.
 
-If the config file already exists and has other servers, merge the `tradingview` entry into the existing `mcpServers` object. Do not overwrite other servers.
+## 3. Connect to Desktop
 
-## Step 3: Launch TradingView Desktop
+Run the following from the repository root. If the first check succeeds, skip the launch step.
 
-TradingView Desktop must be running with Chrome DevTools Protocol enabled.
-
-**Auto-detect and launch (recommended):**
-After the MCP server is connected, use the `tv_launch` tool — it auto-detects TradingView on Mac, Windows, and Linux.
-
-**Manual launch by platform:**
-
-Mac:
-```bash
-./scripts/launch_tv_debug_mac.sh
+```sh
+node src/cli/index.js status
+node src/cli/index.js launch
+node src/cli/index.js status
 ```
 
-Windows:
+The equivalent MCP calls are `tv_health_check` and `tv_launch`. Keep the debugging endpoint on `127.0.0.1`. The default port is `9222`. For a different local port, set `TV_CDP_PORT` consistently in the shell and MCP client.
 
-TradingView for Windows now ships **only as an MSIX package** (Microsoft Store and tvd-packages.tradingview.com both install under `C:\Program Files\WindowsApps\`). Use the launch script — it resolves the install via `Get-AppxPackage`, which works without admin rights:
+- **macOS** reuses a ready session. If Desktop is open without debugging, wait until it is safe to quit normally, then run the launcher. A restart requires explicit permission. If Desktop prompts about unsaved work, resolve the prompt yourself.
+- **Windows** supports traditional and MSIX installs. For MSIX, the launcher may copy the app to `%LOCALAPPDATA%\tradingview-mcp` when the original cannot launch. Look for `msix_local_copy: true`. Leave WindowsApps permissions alone.
+- **Linux** can also start an installed executable with `tradingview --remote-debugging-port=9222` if available on the path.
 
-```bat
-scripts\launch_tv_debug.bat
-```
+The standalone Windows and Linux launch scripts can terminate an existing process. Use the CLI above for a session you want to keep.
 
-Or, preferred: let the `tv_launch` MCP tool do it — it auto-detects MSIX installs and, on Windows builds where launching from `WindowsApps` is blocked with **"Access is denied"**, automatically copies the package to `%LOCALAPPDATA%\tradingview-mcp\` (one-time, ~330MB) and launches from the copy. The copy keeps your login, layout, and chart state. If the fallback was used, the result includes `msix_local_copy: true`.
+## 4. Verify the connection
 
-Manual equivalent of that fallback, if you need it:
+Open a chart. A successful `tv_health_check` returns `success`, `cdp_connected` and `api_available` as `true` with a chart symbol and resolution. Tool discovery alone only checks the server. It cannot verify the live chart, Pine editor or Replay.
 
-```powershell
-$pkg = (Get-AppxPackage TradingView.Desktop).InstallLocation
-Copy-Item "$pkg\*" "$env:LOCALAPPDATA\tradingview-mcp\TradingView" -Recurse -Force
-& "$env:LOCALAPPDATA\tradingview-mcp\TradingView\TradingView.exe" --remote-debugging-port=9222
-```
+| Result | Next step |
+|---|---|
+| `CDP_REFUSED` or `CDP_RESTART_REQUIRED` | Check the port. On Mac, quit normally when ready if a restart is required. |
+| `CDP_NO_CHART` or `CDP_CHART_NOT_READY` | Open a chart or wait for it to load, then run the check again. |
+| `CDP_TIMEOUT`, `CDP_TARGET_LIST` or `CDP_ATTACH` | Check the endpoint and the chart tab. Avoid terminating unrelated processes. |
+| `tv` command missing | Use `node src/cli/index.js` or run `npm link` in the repository to add the optional global command. |
 
-Reading files out of `WindowsApps` by exact path is allowed even where executing them isn't. Do **not** try to change ACLs on `WindowsApps` with `icacls` — it fails and can break app servicing.
+## 5. Choose the test scope
 
-Legacy (pre-MSIX) installs:
-```bash
-%LOCALAPPDATA%\TradingView\TradingView.exe --remote-debugging-port=9222
-```
+`npm test` runs offline. `npm run lint` checks source files. `npm run test:online` sends sample scripts to TradingView. `npm run test:e2e` operates on a live Desktop and can change the editor or chart. `npm run test:all` includes both online and desktop checks. Use a disposable session and obtain permission before any live changes.
 
-Linux:
-```bash
-/opt/TradingView/tradingview --remote-debugging-port=9222
-# or: tradingview --remote-debugging-port=9222
-```
-
-## Step 4: Restart Claude Code
-
-The MCP server only loads when Claude Code starts. After adding the config:
-
-1. Exit Claude Code (Ctrl+C)
-2. Relaunch Claude Code
-3. The tradingview MCP server should connect automatically
-
-## Step 5: Verify Connection
-
-Use the `tv_health_check` tool. Expected response:
-
-```json
-{
-  "success": true,
-  "cdp_connected": true,
-  "chart_symbol": "...",
-  "api_available": true
-}
-```
-
-If `cdp_connected: false`, TradingView is not running with `--remote-debugging-port=9222`.
-
-## Step 6: Install CLI (Optional)
-
-To use the `tv` CLI command globally:
-
-```bash
-cd ~/tradingview-mcp
-npm link
-```
-
-Then `tv status`, `tv quote`, `tv pine compile`, etc. work from anywhere.
-
-## Troubleshooting
-
-| Problem | Solution |
-|---------|----------|
-| `CDP_REFUSED` or `CDP_RESTART_REQUIRED` | Check the configured port. If Desktop is already running on Mac, quit normally when ready before trying the launcher. |
-| `CDP_NO_CHART` or `CDP_CHART_NOT_READY` | Open or wait for a chart, then retry the health check. |
-| `CDP_TIMEOUT`, `CDP_TARGET_LIST` or `CDP_ATTACH` | Check the endpoint and chart tab. Do not terminate a process to free the port. |
-| Windows: "Access is denied" launching from `WindowsApps` | Use `tv_launch` (auto copy-fallback) or the manual copy snippet in Step 3 — never `icacls` on WindowsApps |
-| `ECONNREFUSED` | TradingView isn't running or port 9222 is blocked |
-| MCP server not showing in Claude Code | Check `~/.claude/.mcp.json` syntax, restart Claude Code |
-| `tv` command not found | Run `npm link` from the project directory |
-| Tools return stale data | TradingView may still be loading — wait a few seconds |
-| Pine Editor tools fail | Open the Pine Editor panel first (`ui_open_panel pine-editor open`) |
-
-## What to Read Next
-
-- `CLAUDE.md` — Decision tree for which tool to use when (auto-loaded by Claude Code)
-- `README.md` — Full tool reference (78 MCP tools, 30 CLI commands)
-- `RESEARCH.md` — Research context and open questions
+See the [tool reference](README.md#tool-reference), [security policy](SECURITY.md) and [contribution guide](CONTRIBUTING.md).

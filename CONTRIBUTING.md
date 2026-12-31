@@ -1,6 +1,8 @@
 # Contributing
 
-Thanks for your interest in contributing to tradingview-mcp.
+**English** · [简体中文](CONTRIBUTING.zh-CN.md) · [README](README.md)
+
+This guide covers changes to the locally running MCP bridge, its CLI and documentation.
 
 ## Scope
 
@@ -36,15 +38,19 @@ If you're unsure whether a feature fits, open an issue to discuss before submitt
 
 ## Development
 
-```bash
-npm install
-npm run lint      # eslint — the no-undef guard catches unfinished refactors
-npm run test:unit # offline unit tests (no TradingView needed)
-npm run test:e2e  # requires TradingView running with CDP on port 9222
-tv status         # verify CDP connection (TradingView must be running)
+```sh
+npm ci --ignore-scripts
+npm run lint
+npm test
 ```
 
-Core functions take an optional `_deps` parameter resolved via `_resolve(_deps)` so they're unit-testable — see `src/core/replay.js` or `src/core/health.js` for the pattern.
+`npm test` runs offline. See the [setup guide](SETUP_GUIDE.md) for separate online and live Desktop checks. Only run live tests with permission in a disposable session.
+
+### Documentation and release notes
+
+Keep the default documentation and release titles in English. Link each user-facing Markdown file to its Simplified Chinese counterpart (`*.zh-CN.md`) and back. Update both changelogs together. For GitHub Releases, put English first, followed by a complete Simplified Chinese section. Keep version numbers, commands, verification limits and comparison links consistent.
+
+Some core functions accept an optional `_deps` parameter for testing. See `src/core/replay.js` and `src/core/health.js` for examples.
 
 ## Pull Requests
 
@@ -52,8 +58,8 @@ Core functions take an optional `_deps` parameter resolved via `_resolve(_deps)`
 - **Search open PRs before writing code** — popular bugs here have attracted 20+ duplicate fixes; if an open PR already covers it, comment there instead
 - Add tests for new functionality where possible
 - Ensure `npm run lint` and `npm run test:unit` pass
-- Test against a live TradingView Desktop instance before submitting, and describe in the PR body exactly what you ran and observed — PRs with real verification notes merge much faster
+- For changes involving Desktop, describe the actual checks you ran and any behavior left untested. Keep documentation-only checks separate from live testing.
 
 ## Bug Reports
 
-Include: OS, TradingView Desktop version and install type (installer vs Microsoft Store/MSIX), the exact tool call with its full JSON result, and `tv_health_check` output. One-line issues without repro details will be closed.
+Include the OS, Desktop version, installation type, steps to reproduce, relevant tool output and `tv_health_check` results. Remove credentials, private scripts and account details before sharing.

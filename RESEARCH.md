@@ -1,5 +1,9 @@
 # Research Notes
 
+**English** · [简体中文](RESEARCH.zh-CN.md) · [README](README.md)
+
+These observations come from the original project. They are informal examples, with no controlled benchmark or release-specific performance guarantee.
+
 ## Motivation
 
 Agent-forward trading represents an emerging paradigm where LLM agents assist — but do not replace — human traders. This project is a practical exploration of the interface layer required to make that possible.
