@@ -271,16 +271,43 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 
 | Tool | Step |
 |------|------|
-| `pine_set_source` | 1. Inject code into editor |
-| `pine_smart_compile` | 2. Compile with auto-detection + error check |
-| `pine_get_errors` | 3. Read compilation errors if any |
-| `pine_get_console` | 4. Read log.info() output |
-| `pine_save` | 5. Save to TradingView cloud |
+| `pine_set_source` | Replace the editor buffer and compare the full text with the input |
+| `pine_compile` / `pine_smart_compile` | Apply once, check compiler diagnostics and identify the resulting study |
+| `pine_get_errors` | Read errors and warnings separately |
+| `pine_get_console` | Read console output |
+| `pine_save` | Explicit cloud save, only when separately authorized |
 | `pine_get_source` | Read current script (**warning: can be 200KB+ for complex scripts**) |
 | `pine_new` | Create blank indicator/strategy/library |
 | `pine_open` / `pine_list_scripts` | Open or list saved scripts |
 | `pine_analyze` | Offline static analysis (no chart needed) |
 | `pine_check` | Server-side compile check (no chart needed) |
+
+#### Applying a local draft
+
+Use a disposable editor and chart. Keep the local file authoritative. After `pine_set_source` succeeds, pass
+its `source_sha256` to **one** compile tool as `expected_source_sha256`. The CLI equivalent is
+`tv pine compile --expected-source-sha256 HASH`. Without a digest, Apply checks the current buffer only.
+`node scripts/pine_push.js` performs both steps with `scripts/current.pine`. It replaces editor text.
+
+Digests use UTF-8 with CRLF and CR normalized to LF. The counts include trailing newlines and use
+JavaScript string length for `char_count`. Apply rechecks the full text, model and chart in the same page.
+It clicks one identified Pine control and never invokes Save, Publish or a keyboard fallback.
+Applying a script can still change the chart or create a draft in Desktop. The caller owns cleanup.
+
+| Status | Meaning |
+|---|---|
+| `verified` | Fresh compilation and chart messages, no errors, and a single matching new study ID or changed revision |
+| `failed` | New compiler errors. Inspect line and column information |
+| `not_started` | Nothing clicked. Check the source hash, editor, chart or control availability |
+| `unknown` | The action may have taken effect. Inspect the editor and chart before any retry |
+
+Only `verified` reports success. The other results set MCP `isError` and a nonzero CLI exit code.
+The current chart and editor are bound during each compile. The digest verifies text across calls.
+It does not lock a tab or pane between separate calls. Never switch charts mid-workflow.
+Apply checks for a new start message during the click and waits up to 10 seconds for the result.
+Delayed start messages, unrecognized or hidden console messages, computed titles,
+duplicate study names, or a missing revision for an in-place update can leave the result unknown.
+Offline tests simulate these cases. A successful tool handshake alone cannot verify a Desktop build's editor UI.
 
 ### Replay Mode
 

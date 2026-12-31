@@ -2,6 +2,10 @@ import { register } from '../router.js';
 import * as core from '../../core/pine.js';
 import { readFileSync } from 'fs';
 
+const compileOptions = {
+  'expected-source-sha256': { type: 'string', description: 'Require the verified source digest from pine set/get' },
+};
+
 async function readStdin() {
   if (process.stdin.isTTY) return null;
   const chunks = [];
@@ -33,12 +37,14 @@ register('pine', {
       },
     }],
     ['compile', {
-      description: 'Smart compile: detect button, compile, check errors',
-      handler: () => core.smartCompile(),
+      description: 'Apply once and verify source, diagnostics and study identity without requesting Save',
+      options: compileOptions,
+      handler: opts => core.smartCompile({ expected_source_sha256: opts['expected-source-sha256'] }),
     }],
     ['raw-compile', {
-      description: 'Click compile/add button without smart detection',
-      handler: () => core.compile(),
+      description: 'Alias for pine compile, with the same verification',
+      options: compileOptions,
+      handler: opts => core.compile({ expected_source_sha256: opts['expected-source-sha256'] }),
     }],
     ['analyze', {
       description: 'Offline static analysis (no TradingView needed)',

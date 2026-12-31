@@ -3,13 +3,17 @@
  * All functions accept plain options objects and return plain JS objects.
  * They throw on error (callers catch and format).
  */
-import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { createHash } from 'node:crypto';
+import { evaluate, evaluateAsync, evaluateOn, getClient } from '../connection.js';
+import { applyOnChart, readDiagnostics } from './pine-compile.js';
 
 // ── Monaco finder (injected into TV page) ──
 const FIND_MONACO = `
   (function findMonacoEditor() {
-    var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-    if (!container) return null;
+    var containers = Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco'))
+      .filter(node => node.getClientRects().length);
+    if (containers.length !== 1) return null;
+    var container = containers[0];
     var el = container;
     var fiberKey;
     for (var i = 0; i < 20; i++) {
@@ -25,22 +29,25 @@ const FIND_MONACO = `
       if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
         var env = current.memoizedProps.value.monacoEnv;
         if (env.editor && typeof env.editor.getEditors === 'function') {
-          var editors = env.editor.getEditors();
-          if (editors.length > 0) return { editor: editors[0], env: env };
+          var editors = env.editor.getEditors().filter(editor => {
+            var node = editor.getDomNode?.();
+            return node && (node === container || node.contains(container) || container.contains(node));
+          });
+          if (editors.length === 1) return { editor: editors[0], env: env, container: container };
         }
       }
       current = current.return;
     }
     return null;
   })()
-`;
+`.trim();
 
 /**
  * Opens the Pine Editor panel and waits for Monaco to become available.
  * Returns true if editor is accessible, false on timeout.
  */
-export async function ensurePineEditorOpen() {
-  const already = await evaluate(`
+export async function ensurePineEditorOpen(run = evaluate) {
+  const already = await run(`
     (function() {
       var m = ${FIND_MONACO};
       return m !== null;
@@ -48,17 +55,12 @@ export async function ensurePineEditorOpen() {
   `);
   if (already) return true;
 
-  await evaluate(`
+  await run(`
     (function() {
       var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-      if (!bwb) return;
-      if (typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab();
-      else if (typeof bwb.showWidget === 'function') bwb.showWidget('pine-editor');
-    })()
-  `);
-
-  await evaluate(`
-    (function() {
+      if (Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).some(node => node.getClientRects().length)) return;
+      if (typeof bwb?.activateScriptEditorTab === 'function') return bwb.activateScriptEditorTab();
+      if (typeof bwb?.showWidget === 'function') return bwb.showWidget('pine-editor');
       var btn = document.querySelector('[aria-label="Pine"]')
         || document.querySelector('[data-name="pine-dialog-button"]');
       if (btn) btn.click();
@@ -67,7 +69,7 @@ export async function ensurePineEditorOpen() {
 
   for (let i = 0; i < 50; i++) {
     await new Promise(r => setTimeout(r, 200));
-    const ready = await evaluate(`(function() { return ${FIND_MONACO} !== null; })()`);
+    const ready = await run(`(${FIND_MONACO}) !== null`);
     if (ready) return true;
   }
   return false;
@@ -179,7 +181,7 @@ export function analyze({ source }) {
     success: true,
     issue_count: diagnostics.length,
     diagnostics,
-    note: diagnostics.length === 0 ? 'No static analysis issues found. Use pine_compile or pine_smart_compile for full server-side compilation check.' : undefined,
+    note: diagnostics.length === 0 ? 'No static issues found. Compilation and chart application have not been tested.' : undefined,
   };
 }
 
@@ -209,25 +211,22 @@ export async function check({ source }) {
   const warnings = [];
   const inner = result?.result;
 
-  if (inner) {
-    if (inner.errors2 && inner.errors2.length > 0) {
-      for (const e of inner.errors2) {
-        errors.push({
-          line: e.start?.line, column: e.start?.column,
-          end_line: e.end?.line, end_column: e.end?.column,
-          message: e.message,
-        });
-      }
-    }
-    if (inner.warnings2 && inner.warnings2.length > 0) {
-      for (const w of inner.warnings2) {
-        warnings.push({ line: w.start?.line, column: w.start?.column, message: w.message });
-      }
-    }
-  }
-
-  if (result.error && typeof result.error === 'string') {
+  if (typeof result?.error === 'string' && result.error) {
     errors.push({ message: result.error });
+  } else {
+    if (result?.error || result?.success !== true || !inner || typeof inner !== 'object' || Array.isArray(inner) ||
+        !Array.isArray(inner.errors2 ?? []) || !Array.isArray(inner.warnings2 ?? [])) {
+      return { success: false, compiled: null, code: 'PINE_INVALID_RESPONSE', error: 'Unrecognized compiler response.' };
+    }
+    for (const e of inner.errors2 ?? []) {
+      errors.push({
+        line: e.start?.line, column: e.start?.column, end_line: e.end?.line, end_column: e.end?.column,
+        message: e.message,
+      });
+    }
+    for (const w of inner.warnings2 ?? []) {
+      warnings.push({ line: w.start?.line, column: w.start?.column, message: w.message });
+    }
   }
 
   const compiled = errors.length === 0;
@@ -244,104 +243,100 @@ export async function check({ source }) {
 
 // ── Functions requiring TradingView connection ──
 
-export async function getSource() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor or Monaco not found in React fiber tree.');
+const normalizeSource = text => text.replace(/\r\n?/g, '\n');
 
-  const source = await evaluate(`
+function sourceInfo(text) {
+  const source = normalizeSource(text);
+  return {
+    source_sha256: createHash('sha256').update(source, 'utf8').digest('hex'),
+    line_count: source.split('\n').length,
+    char_count: source.length,
+  };
+}
+
+async function inEditor(expression, opts) {
+  const client = await getClient();
+  const run = (js, options) => evaluateOn(client, js, options);
+  if (!await ensurePineEditorOpen(run)) {
+    throw Object.assign(new Error('Could not locate a unique Pine editor.'), { code: 'PINE_EDITOR_UNAVAILABLE' });
+  }
+  return run(expression, opts);
+}
+
+async function editorBuffer(source) {
+  const text = await inEditor(`
     (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return null;
+      const m = ${FIND_MONACO};
+      const model = m?.editor.getModel();
+      if (!model) return null;
+      const source = ${JSON.stringify(source)};
+      if (source !== undefined) {
+        const option = m.env.editor.EditorOption?.readOnly;
+        if (option != null && m.editor.getOption(option)) throw new Error('Pine editor is read-only.');
+        m.editor.setValue(source);
+      }
+      if (model !== m.editor.getModel()) return null;
       return m.editor.getValue();
     })()
   `);
+  if (typeof text !== 'string') throw new Error('Unable to verify the Pine editor model.');
+  return text;
+}
 
-  if (source === null || source === undefined) {
-    throw new Error('Monaco editor found but getValue() returned null.');
-  }
-
-  return { success: true, source, line_count: source.split('\n').length, char_count: source.length };
+export async function getSource() {
+  const source = await editorBuffer();
+  return { success: true, source, ...sourceInfo(source) };
 }
 
 export async function setSource({ source }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const escaped = JSON.stringify(source);
-  const set = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return false;
-      m.editor.setValue(${escaped});
-      return true;
-    })()
-  `);
-
-  if (!set) throw new Error('Monaco found but setValue() failed.');
-  return { success: true, lines_set: source.split('\n').length };
-}
-
-export async function compile() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const clicked = await evaluate(`
-    (function() {
-      var btns = document.querySelectorAll('button');
-      var fallback = null;
-      var saveBtn = null;
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/save and add to chart/i.test(text)) {
-          btns[i].click();
-          return 'Save and add to chart';
-        }
-        if (!fallback && /^(Add to chart|Update on chart)/i.test(text)) {
-          fallback = btns[i];
-        }
-        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1 && btns[i].offsetParent !== null) {
-          saveBtn = btns[i];
-        }
-      }
-      if (fallback) { fallback.click(); return fallback.textContent.trim(); }
-      if (saveBtn) { saveBtn.click(); return 'Pine Save'; }
-      return null;
-    })()
-  `);
-
-  if (!clicked) {
-    const c = await getClient();
-    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
+  if (typeof source !== 'string') throw new Error('Expected Pine source text.');
+  const text = await editorBuffer(source);
+  const info = sourceInfo(text);
+  if (normalizeSource(text) !== normalizeSource(source)) {
+    return { success: false, code: 'PINE_READBACK_MISMATCH', error: 'Full source readback differs from input.', ...info };
   }
-
-  await new Promise(r => setTimeout(r, 2000));
-  return { success: true, button_clicked: clicked || 'keyboard_shortcut', source: 'dom_fallback' };
+  return { success: true, lines_set: info.line_count, ...info };
 }
+
+let applying = false;
+
+export async function compile({ expected_source_sha256 } = {}) {
+  const base = { success: false, compiled: null, study_added: null };
+  if (applying) {
+    return { ...base, status: 'not_started', code: 'PINE_COMPILE_BUSY', error: 'Another Apply is in progress.', button_clicked: null };
+  }
+  if (expected_source_sha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(expected_source_sha256)) {
+    return { ...base, status: 'not_started', code: 'PINE_INVALID_HASH', error: 'Expected a 64-digit SHA-256 hex digest.', button_clicked: null };
+  }
+  // One call binds all post-click checks to this page and editor instance.
+  applying = true;
+  try {
+    const hash = expected_source_sha256?.toLowerCase();
+    const result = await inEditor(`(${applyOnChart})(() => ${FIND_MONACO}, ${readDiagnostics}, ${JSON.stringify(hash)})`, { awaitPromise: true });
+    if (!result?.status) throw new Error('No Apply result received.');
+    const success = result.status === 'verified';
+    return {
+      ...base, ...result, success,
+      compiled: success ? true : result.status === 'failed' ? false : null,
+      ...(result.button_clicked && { source: 'dom_fallback' }),
+    };
+  } catch (err) {
+    if (/^CDP_/.test(err.code) || err.code === 'PINE_EDITOR_UNAVAILABLE') {
+      return { ...base, status: 'not_started', code: err.code, error: err.message, button_clicked: null };
+    }
+    return { ...base, status: 'unknown', code: 'PINE_UNCONFIRMED', error: 'Lost Apply confirmation. Inspect the editor and chart before retrying.' };
+  } finally {
+    applying = false;
+  }
+}
+
+// Both existing entry points share the same single-click implementation.
+export const smartCompile = compile;
 
 export async function getErrors() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const errors = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return [];
-      var model = m.editor.getModel();
-      if (!model) return [];
-      var markers = m.env.editor.getModelMarkers({ resource: model.uri });
-      return markers.map(function(mk) {
-        return { line: mk.startLineNumber, column: mk.startColumn, message: mk.message, severity: mk.severity };
-      });
-    })()
-  `);
-
-  return {
-    success: true,
-    has_errors: errors?.length > 0,
-    error_count: errors?.length || 0,
-    errors: errors || [],
-  };
+  const result = await inEditor(`(${readDiagnostics})(${FIND_MONACO})`);
+  if (!result) return { success: false, code: 'PINE_DIAGNOSTICS_UNAVAILABLE', error: 'Cannot read compiler diagnostics.' };
+  return { success: true, ...result };
 }
 
 export async function save() {
@@ -424,85 +419,6 @@ export async function getConsole() {
   `);
 
   return { success: true, entries: entries || [], entry_count: entries?.length || 0 };
-}
-
-export async function smartCompile() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const studiesBefore = await evaluate(`
-    (function() {
-      try {
-        var chart = window.TradingViewApi._activeChartWidgetWV.value();
-        if (chart && typeof chart.getAllStudies === 'function') return chart.getAllStudies().length;
-      } catch(e) {}
-      return null;
-    })()
-  `);
-
-  const buttonClicked = await evaluate(`
-    (function() {
-      var btns = document.querySelectorAll('button');
-      var addBtn = null;
-      var updateBtn = null;
-      var saveBtn = null;
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/save and add to chart/i.test(text)) {
-          btns[i].click();
-          return 'Save and add to chart';
-        }
-        if (!addBtn && /^add to chart$/i.test(text)) addBtn = btns[i];
-        if (!updateBtn && /^update on chart$/i.test(text)) updateBtn = btns[i];
-        if (!saveBtn && btns[i].className.indexOf('saveButton') !== -1 && btns[i].offsetParent !== null) saveBtn = btns[i];
-      }
-      if (addBtn) { addBtn.click(); return 'Add to chart'; }
-      if (updateBtn) { updateBtn.click(); return 'Update on chart'; }
-      if (saveBtn) { saveBtn.click(); return 'Pine Save'; }
-      return null;
-    })()
-  `);
-
-  if (!buttonClicked) {
-    const c = await getClient();
-    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
-  }
-
-  await new Promise(r => setTimeout(r, 2500));
-
-  const errors = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return [];
-      var model = m.editor.getModel();
-      if (!model) return [];
-      var markers = m.env.editor.getModelMarkers({ resource: model.uri });
-      return markers.map(function(mk) {
-        return { line: mk.startLineNumber, column: mk.startColumn, message: mk.message, severity: mk.severity };
-      });
-    })()
-  `);
-
-  const studiesAfter = await evaluate(`
-    (function() {
-      try {
-        var chart = window.TradingViewApi._activeChartWidgetWV.value();
-        if (chart && typeof chart.getAllStudies === 'function') return chart.getAllStudies().length;
-      } catch(e) {}
-      return null;
-    })()
-  `);
-
-  const studyAdded = (studiesBefore !== null && studiesAfter !== null) ? studiesAfter > studiesBefore : null;
-
-  return {
-    success: true,
-    button_clicked: buttonClicked || 'keyboard_shortcut',
-    has_errors: errors?.length > 0,
-    errors: errors || [],
-    study_added: studyAdded,
-  };
 }
 
 export async function newScript({ type }) {

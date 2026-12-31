@@ -48,7 +48,8 @@ Changing the chart:
 - indicator_set_inputs → change indicator settings (length, source, etc.)
 
 Pine Script development:
-- pine_set_source → inject code, pine_smart_compile → compile + check errors
+- pine_set_source → verify text, then pass source_sha256 as expected_source_sha256 to pine_smart_compile
+- pine_compile is equivalent. Use only one. Inspect unknown outcomes before retrying. Save is separate and requires explicit permission.
 - pine_get_errors → read errors, pine_get_console → read log output
 - WARNING: pine_get_source can return 200KB+ for complex scripts — avoid unless editing
 

@@ -131,9 +131,9 @@ export async function run(argv) {
 async function execute(handler, values, positionals) {
   try {
     const result = await handler(values, positionals);
-    if (result?.success === false && /^CDP_/.test(result.code)) {
+    if (result?.success === false && /^(CDP|PINE)_/.test(result.code)) {
       console.error(JSON.stringify(result, null, 2));
-      process.exit(2);
+      process.exit(result.code.startsWith('CDP_') ? 2 : 1);
     }
     console.log(JSON.stringify(result, null, 2));
     process.exit(0);

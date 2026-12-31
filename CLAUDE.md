@@ -42,12 +42,12 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `chart_set_visible_range` → zoom to exact date range (unix timestamps)
 
 ### "Work on Pine Script"
-1. `pine_set_source` → inject code into editor
-2. `pine_smart_compile` → compile with auto-detection + error check
-3. `pine_get_errors` → read compilation errors
+1. `pine_set_source` → replace a disposable editor buffer and verify full readback
+2. Pass its `source_sha256` as `expected_source_sha256` to `pine_smart_compile` or its alias `pine_compile` once. Inspect unknown outcomes before retrying.
+3. `pine_get_errors` → read errors and warnings separately
 4. `pine_get_console` → read log.info() output
 5. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
-6. `pine_save` → save to TradingView cloud
+6. `pine_save` → separate cloud save requiring explicit authorization
 7. `pine_new` → create blank indicator/strategy/library
 8. `pine_open` → load a saved script by name
 

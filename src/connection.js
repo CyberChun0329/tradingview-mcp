@@ -134,7 +134,11 @@ export async function getTargetInfo() {
 }
 
 export async function evaluate(expression, opts = {}) {
-  const c = await getClient();
+  return evaluateOn(await getClient(), expression, opts);
+}
+
+// A multi-step editor operation must not reconnect to a different chart halfway through.
+export async function evaluateOn(c, expression, opts = {}) {
   const result = await c.Runtime.evaluate({
     expression,
     returnByValue: true,
