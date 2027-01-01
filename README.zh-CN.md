@@ -10,8 +10,9 @@
 
 | 发布版本 | 主要变化 |
 |---|---|
-| [v1.2.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.2.0) | 核对 Pine 源码，并确认指标或策略是否成功应用到图表。 |
-| [v1.1.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.1.0) | 复用 macOS 图表连接，默认只运行离线测试。 |
+| [v1.3.0](CHANGELOG.zh-CN.md#v130) | 适配 TradingView Desktop 4，改进回放、Pine 编辑器和图表操作。 |
+| [v1.2.0](CHANGELOG.zh-CN.md#v120) | 核对 Pine 源码，并确认指标或策略是否成功应用到图表。 |
+| [v1.1.0](CHANGELOG.zh-CN.md#v110) | 复用 macOS 图表连接，默认只运行离线测试。 |
 
 > [!WARNING]
 > 本项目与 TradingView Inc. 无隶属或合作关系，也未获其认可。使用前请阅读[免责声明](#免责声明)。
@@ -25,7 +26,7 @@
 > [!CAUTION]
 > 本项目经 Electron 调试接口使用 TradingView 未公开的内部接口。客户端更新可能导致相关功能失效。对稳定性有要求时，可固定已验证的 Desktop 版本。
 
-## v1.3.0 维护说明（未发布）
+## v1.3.0 维护说明
 
 保留全部 84 个工具的名称，未增加依赖。
 
@@ -44,7 +45,7 @@
 
 选择后面还有多根历史 K 线的日期，用 `{"date":"YYYY-MM-DD"}` 调用 `replay_start`。保持自动播放关闭，每次调用一次 `replay_step`。回放时间必须向前推进，工具才会报告成功。若超时，先核对 `replay_status` 和图表，再决定是否重试。图表通常标记开盘时间，回放时钟可能显示该根 K 线的结束时间。
 
-`replay_stop` 会核对回放是否已停止。Desktop 可能把手动价格轴切换为自动缩放，请在测试前记录原视图，退出后再核对一次。
+在 Desktop 4 上，`replay_start` 会直接选择回放日期。请保持图表、品种和周期不变。调用 `replay_stop` 后，工具会等回放工具栏关闭、实时行情加载完成，再恢复首次启动回放前的手动价格轴范围。若加载超时，请在原图表上重试 `replay_stop`。
 
 ## 工作方式
 

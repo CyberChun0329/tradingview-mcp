@@ -10,6 +10,7 @@ This fork continues the work of `tradesdontlie/tradingview-mcp`. The original co
 
 | Release | Highlights |
 |---|---|
+| [v1.3.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.3.0) | Improve Replay, Pine editor and chart compatibility with TradingView Desktop 4. |
 | [v1.2.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.2.0) | Verify Pine source and confirm the resulting study on the chart. |
 | [v1.1.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.1.0) | Reuse macOS chart sessions and run offline tests by default. |
 
@@ -25,7 +26,7 @@ This fork continues the work of `tradesdontlie/tradingview-mcp`. The original co
 > [!CAUTION]
 > This tool accesses undocumented internal TradingView APIs via the Electron debug interface. These can change or break without notice in any TradingView update. Pin your TradingView Desktop version if stability matters to you.
 
-## v1.3.0 maintenance notes (unreleased)
+## v1.3.0 maintenance notes
 
 The existing 84 tools keep their names. No new dependencies are required.
 
@@ -321,7 +322,7 @@ Offline tests simulate these cases. A successful tool handshake alone cannot ver
 
 Pick a date with several historical bars ahead. Call `replay_start` with `{"date":"YYYY-MM-DD"}`, then call `replay_step` once per bar with autoplay off. Each successful step requires a later Replay timestamp. If a step times out, check `replay_status` and the chart before retrying. The Replay clock can show the end of a bar while the chart labels its opening time.
 
-`replay_stop` checks that Replay has stopped. Desktop may switch a manual price axis to automatic scaling. Record the original view before testing and check it again afterward.
+On Desktop 4, `replay_start` selects the date directly. Keep the same chart, symbol and interval. When you call `replay_stop`, the bridge waits for the toolbar to close and the live series to load, then restores the manual price ranges recorded at the first start. If loading times out, retry `replay_stop` on the original chart.
 
 | Tool | Step |
 |------|------|

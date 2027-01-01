@@ -44,7 +44,12 @@ function mockDeps(responses = {}, sequence) {
 describe('Replay controller loading', () => {
   it('awaits the lazy controller and date selection over CDP, then reuses the controller', async t => {
     let loads = 0, running = false, current = null;
+    const model = { panes: () => [], mainSeries: () => ({
+      isInReplay: () => ({ value: () => running }), isLoading: () => false, isCompleted: () => true,
+    }) };
     const tv = {
+      _activeChartWidgetWV: { value: () => ({ _chartWidget: { model: () => ({ model: () => model }) },
+        symbol: () => 'BTCUSD', resolution: () => '240' }) },
       _replayApi: null,
       async replayApi() {
         loads++;
@@ -333,6 +338,112 @@ describe('autoplay() — delay validation', () => {
       () => autoplay({ speed: 1000, _deps }),
       (err) => err.message.includes('not started'),
     );
+  });
+});
+
+describe('Replay exit on Desktop 4', () => {
+  function desktop() {
+    const state = { symbol: 'BTCUSD', running: false, time: null, loading: false, updates: 0 };
+    const range = value => ({ value, clone: () => range(value), equals: r => r.value === value });
+    const manual = {
+      auto: false, range: range(42), mode() { return { autoScale: this.auto }; },
+      isAutoScale() { return this.auto; }, priceRange() { return this.range; },
+      setMode(mode) { this.auto = mode.autoScale; }, setPriceRange(r) { this.range = r; },
+    };
+    const pane = { leftPriceScales: () => [manual], rightPriceScales: () => [{ isAutoScale: () => true }] };
+    const model = {
+      panes: () => [pane], lightUpdate() { state.updates++; },
+      mainSeries: () => ({ isInReplay: () => ({ value: () => state.running }),
+        isLoading: () => state.loading, isCompleted: () => true }),
+    };
+    const chart = { _chartWidget: { model: () => ({ model: () => model }) },
+      symbol: () => state.symbol, resolution: () => '240' };
+    const toolbar = { _isMounted: false };
+    const replay = {
+      _replayUIController: { _toolbar: toolbar },
+      isReplayAvailable: () => true, isReplayStarted: () => state.running, currentDate: () => state.time,
+      showReplayToolbar() { assert.fail('explicit toolbar opens the date picker'); },
+      selectDate(ms) {
+        state.time = ms / 1000;
+        toolbar._isMounted = state.running = manual.auto = true;
+        manual.range = range(99);
+        if (state.reject) throw Error('selection failed');
+      },
+      selectFirstAvailableDate() { this.selectDate(1700000000000); },
+      stopReplay() { state.running = false; toolbar._isMounted = !!state.stuck; },
+    };
+    const window = { TradingViewApi: { _activeChartWidgetWV: { value: () => chart }, _replayApi: replay } };
+    return { state, manual, toolbar, _deps: { evaluate: expr => runInNewContext(expr, { window }) } };
+  }
+
+  it('keeps the first manual range through reselection and waits for toolbar and live bars', async t => {
+    const { state, manual, toolbar, _deps } = desktop();
+    await start({ _deps });
+    await start({ date: '2026-12-28', _deps });
+    state.stuck = true;
+    let polls = 0;
+    t.mock.method(globalThis, 'setTimeout', fn => {
+      assert.equal(manual.auto, true);
+      toolbar._isMounted = false;
+      state.loading = ++polls === 1;
+      setImmediate(fn);
+    });
+    assert.equal((await stop({ _deps })).action, 'replay_stopped');
+    assert.equal(polls, 2);
+    assert.equal(manual.auto, false);
+    assert.equal(manual.range.value, 42);
+    assert.equal((await stop({ _deps })).action, 'already_stopped');
+    assert.equal(state.updates, 1);
+  });
+
+  it('waits for an externally started toolbar without inventing a price range', async t => {
+    const { state, toolbar, _deps } = desktop();
+    state.running = state.stuck = true;
+    t.mock.method(globalThis, 'setTimeout', fn => { toolbar._isMounted = false; setImmediate(fn); });
+    await stop({ _deps });
+    assert.equal(toolbar._isMounted, false);
+    toolbar._isMounted = true;
+    assert.equal((await stop({ _deps })).action, 'already_stopped');
+    assert.equal(toolbar._isMounted, false);
+    assert.equal(state.updates, 0);
+  });
+
+  it('refuses to start if the manual price range cannot be captured', async () => {
+    const { manual, state, _deps } = desktop();
+    manual.range = null;
+    await assert.rejects(start({ _deps }), /Cannot read the manual price range/);
+    assert.equal(state.time, null);
+    assert.equal(manual.auto, false);
+  });
+
+  it('never writes an originally automatic axis', async () => {
+    const { manual, state, _deps } = desktop();
+    manual.auto = true;
+    await start({ _deps });
+    await stop({ _deps });
+    assert.equal(manual.auto, true);
+    assert.equal(state.updates, 0);
+  });
+
+  it('restores the original scale after partial entry fails', async () => {
+    const { manual, state, _deps } = desktop();
+    state.reject = true;
+    await assert.rejects(start({ _deps }), /selection failed/);
+    assert.equal(state.running, false);
+    assert.equal(manual.auto, false);
+    assert.equal(manual.range.value, 42);
+  });
+
+  it('refuses a different chart and lets stop retry without losing the snapshot', async () => {
+    const { manual, state, _deps } = desktop();
+    await start({ _deps });
+    state.symbol = 'OTHER';
+    await assert.rejects(stop({ _deps }), /chart changed/);
+    assert.equal(manual.auto, true);
+    state.symbol = 'BTCUSD';
+    await assert.rejects(start({ _deps }), /still pending/);
+    await stop({ _deps });
+    assert.equal(manual.range.value, 42);
   });
 });
 

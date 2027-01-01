@@ -16,6 +16,54 @@ async function _resolve(deps) {
   return { evaluate, rp };
 }
 
+// Runs in the chart page so a separate CLI process can also finish the session.
+function replayView(tv, replay, restore) {
+  const key = Symbol.for('tradingview-mcp.replayView');
+  const chart = tv?._activeChartWidgetWV?.value();
+  const model = chart?._chartWidget?.model().model();
+  const view = replay[key];
+  if (!model) throw new Error('Replay chart is not ready.');
+  const scales = () => model.panes().flatMap(p => p.leftPriceScales().concat(p.rightPriceScales()));
+  if (!restore) {
+    if (view) throw new Error('Previous Replay view still pending. Retry replay_stop on the original chart.');
+    // Desktop enables autoscale on every manual axis when it selects a date.
+    const manual = scales().filter(s => !s.isAutoScale()).map(scale => {
+      const range = scale.priceRange();
+      if (!range) throw new Error('Cannot read the manual price range before Replay.');
+      return { scale, mode: scale.mode(), range: range.clone() };
+    });
+    replay[key] = { model, symbol: chart.symbol(), resolution: chart.resolution(), manual };
+    return;
+  }
+
+  if (view && (model !== view.model || chart.symbol() !== view.symbol || chart.resolution() !== view.resolution)) {
+    throw new Error('Replay chart changed. Original price ranges were not applied.');
+  }
+  // The controller can report stopped while the chart still shows historical bars.
+  if (replay._replayUIController?._toolbar?._isMounted) return 'waiting';
+  const series = model.mainSeries();
+  if (series.isInReplay().value() || series.isLoading() || !series.isCompleted()) return 'waiting';
+  if (!view) return; // Replay was started outside this bridge.
+
+  const current = scales();
+  if (view.manual.some(({ scale }) => !current.includes(scale))) throw new Error('Replay price axis changed.');
+  for (const { scale, mode, range } of view.manual) {
+    scale.setMode(mode);
+    scale.setPriceRange(range.clone());
+    if (scale.isAutoScale() || !range.equals(scale.priceRange())) throw new Error('Replay price range was not restored.');
+  }
+  if (view.manual.length) model.lightUpdate();
+  delete replay[key];
+}
+
+async function restoreView(evaluate, rp) {
+  for (let i = 0; i < 120; i++) {
+    if (await evaluate(`(${replayView})(window.TradingViewApi, ${rp}, true)`) !== 'waiting') return;
+    await new Promise(r => setTimeout(r, 250));
+  }
+  throw new Error('Replay stopped but the toolbar or live chart is not ready. Retry replay_stop.');
+}
+
 export async function start({ date, _deps } = {}) {
   const ts = date ? new Date(date).getTime() : null;
   if (Number.isNaN(ts)) throw new Error(`Invalid date: "${date}". Use YYYY-MM-DD format.`);
@@ -25,10 +73,21 @@ export async function start({ date, _deps } = {}) {
 
   const wasStarted = await evaluate(wv(`${rp}.isReplayStarted()`));
   const previous = wasStarted ? await evaluate(wv(`${rp}.currentDate()`)) : null;
-  await evaluate(`${rp}.showReplayToolbar()`);
-  // Await both selection paths on the same chart before checking the series.
-  await evaluate(date ? `${rp}.selectDate(${ts})` : `${rp}.selectFirstAvailableDate()`);
+  if (!wasStarted) await evaluate(`(${replayView})(window.TradingViewApi, ${rp}, false)`);
+  try {
+    // Desktop 4 enters Replay on selection. Opening the toolbar first can leave a date picker behind.
+    await evaluate(date ? `${rp}.selectDate(${ts})` : `${rp}.selectFirstAvailableDate()`);
+    return await waitForStart(evaluate, rp, date, ts, previous);
+  } catch (error) {
+    if (!wasStarted) {
+      await evaluate(`${rp}.stopReplay()`);
+      await restoreView(evaluate, rp);
+    }
+    throw error;
+  }
+}
 
+async function waitForStart(evaluate, rp, date, ts, previous) {
   // Poll until replay is fully initialized: isReplayStarted AND currentDate is set.
   // selectDate()'s promise resolves before the data series is ready, so we need
   // to wait for currentDate to become non-null before stepping will work.
@@ -47,9 +106,6 @@ export async function start({ date, _deps } = {}) {
     await new Promise(r => setTimeout(r, 250));
   }
 
-  if (!wasStarted) {
-    try { await evaluate(`${rp}.stopReplay()`); } catch {}
-  }
   throw new Error('Replay failed to start. Check the selected date and timeframe.');
 }
 
@@ -93,11 +149,13 @@ export async function stop({ _deps } = {}) {
   const { evaluate, rp } = await _resolve(_deps);
   const started = await evaluate(wv(`${rp}.isReplayStarted()`));
   if (!started) {
+    await restoreView(evaluate, rp);
     return { success: true, action: 'already_stopped' };
   }
   await evaluate(`${rp}.stopReplay()`);
   for (let i = 0; i < 12; i++) {
     if (await evaluate(wv(`${rp}.isReplayStarted()`)) === false) {
+      await restoreView(evaluate, rp);
       return { success: true, action: 'replay_stopped' };
     }
     await new Promise(r => setTimeout(r, 250));
