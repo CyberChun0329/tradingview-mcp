@@ -1,24 +1,40 @@
 /**
  * Core health/discovery/launch logic.
  */
-import { getTargetInfo, evaluate, isChartTarget, listTargets, CDP_HOST, CDP_PORT } from '../connection.js';
+import { getClient, getTargetInfo, evaluate, evaluateOn, isChartTarget, listTargets, CDP_HOST, CDP_PORT } from '../connection.js';
+import { createRequire } from 'node:module';
 import { existsSync, cpSync, rmSync, readdirSync } from 'fs';
 import { execSync, spawn } from 'child_process';
 import { win32 } from 'node:path';
 
-export async function healthCheck({ _deps } = {}) {
+const MCP_VERSION = createRequire(import.meta.url)('../../package.json').version;
+const untested = () => ({ status: 'untested' });
+const unavailable = () => ({ status: 'unavailable' });
+
+// Runs in the page. Inspect the loader without calling it.
+function replayStatus(tv) {
+  const replay = tv?._replayApi;
+  if (typeof replay?.isReplayAvailable === 'function' && typeof replay?.isReplayStarted === 'function') return 'checked';
+  return replay == null && typeof tv?.replayApi === 'function' ? 'not_loaded' : 'unavailable';
+}
+
+export async function healthCheck({ detailed = false, _deps } = {}) {
   try {
-    return await readChartHealth(_deps);
+    return detailed ? await readDetailedHealth(_deps) : await readChartHealth(_deps);
   } catch (err) {
     const code = /^CDP_/.test(err.code) ? err.code : 'CDP_EVALUATE';
     const hint = {
       CDP_REFUSED: 'Check the configured CDP port. If Desktop is running normally, quit it normally before launching with debugging.',
       CDP_TIMEOUT: 'The configured CDP endpoint timed out. Check the host and port.',
       CDP_TARGET_LIST: 'Check that the configured endpoint serves a CDP target list.',
-      CDP_NO_CHART: 'Open a chart in TradingView Desktop and retry.',
+      CDP_NO_CHART: 'Open a chart if needed. Use tab_list and tab_switch to select an available chart.',
+      CDP_SELECTION_CHANGED: 'The selected tab changed. Verify it with tab_list before retrying.',
       CDP_ATTACH: 'The chart was found but attachment failed. Check whether the tab was closed.',
     }[code] || 'Could not read the chart. Check whether it is still loading.';
-    return { success: false, code, cdp_connected: false, error: err.message, hint };
+    return { success: false, code, cdp_connected: false, error: err.message, hint,
+      ...(detailed && { details: { mcp_version: MCP_VERSION, selected_tab: unavailable(), chart: unavailable(),
+        pane_focus: unavailable(), studies: unavailable(), pine_editor: unavailable(), replay_api: { status: 'unavailable', playback: 'untested' },
+        screenshot: unavailable(), compile: untested() } }) };
   }
 }
 
@@ -62,8 +78,67 @@ async function readChartHealth({ read = evaluate, targetInfo = getTargetInfo } =
   };
 }
 
-export async function discover() {
-  const paths = await evaluate(`
+// Read all page observations in one evaluation on the same attached client.
+async function readDetailedHealth({ client: get = getClient, readOn = evaluateOn } = {}) {
+  const client = await get();
+  let target = null;
+  try { target = (await client.Target.getTargetInfo()).targetInfo; } catch { /* identity unavailable */ }
+  const state = await readOn(client, `
+    (function() {
+      var unavailable = function() { return { status: 'unavailable' }; };
+      var r = { url: window.location.href, title: document.title, chart: unavailable(),
+        pane_focus: unavailable(), studies: unavailable(), pine_editor: unavailable(), replay_api: { status: 'unavailable', playback: 'untested' } };
+      var chart;
+      try {
+        chart = window.TradingViewApi._activeChartWidgetWV.value();
+        var symbol = chart.symbol(), resolution = chart.resolution(), type = chart.chartType();
+        if (symbol && resolution) r.chart = { status: 'checked', symbol: symbol, resolution: resolution, chart_type: type };
+      } catch(e) { /* API may be loading */ }
+      try {
+        var all = window.TradingViewApi._chartWidgetCollection.getAll();
+        if (chart && chart._chartWidget && Array.isArray(all)) {
+          var index = all.indexOf(chart._chartWidget);
+          if (index >= 0) r.pane_focus = { status: 'checked', active_index: index, pane_count: all.length };
+        }
+      } catch(e) { /* focus unavailable */ }
+      try {
+        var studies = chart.getAllStudies();
+        if (Array.isArray(studies)) r.studies = { status: 'checked', count: studies.length };
+      } catch(e) { /* studies unavailable */ }
+      try {
+        var editors = Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco'));
+        r.pine_editor = { status: 'checked', present: editors.some(el => el.getClientRects().length && el.offsetWidth > 0 && el.offsetHeight > 0) };
+      } catch(e) { /* DOM unavailable */ }
+      try {
+        r.replay_api.status = (${replayStatus})(window.TradingViewApi);
+        if (r.replay_api.status === 'checked') r.replay_api.present = true;
+      } catch(e) { /* API unavailable */ }
+      return r;
+    })()
+  `);
+  const chart = state?.chart || unavailable();
+  const ready = chart.status === 'checked';
+  const screenshotPresent = typeof client.Page?.captureScreenshot === 'function';
+  return {
+    success: ready, cdp_connected: true, target_id: target?.targetId ?? null,
+    target_url: state?.url || target?.url, target_title: state?.title || target?.title,
+    chart_symbol: chart.symbol || 'unknown', chart_resolution: chart.resolution || 'unknown',
+    chart_type: chart.chart_type ?? null, api_available: ready,
+    ...(!ready && { code: 'CDP_CHART_NOT_READY', error: 'Chart API unavailable.',
+      hint: 'Wait for the chart to finish loading. Verify Desktop compatibility if this persists.' }),
+    details: {
+      mcp_version: MCP_VERSION,
+      selected_tab: target?.targetId ? { status: 'checked', target_id: target.targetId } : unavailable(),
+      chart, pane_focus: state?.pane_focus || unavailable(), studies: state?.studies || unavailable(),
+      pine_editor: state?.pine_editor || unavailable(), replay_api: state?.replay_api || { status: 'unavailable', playback: 'untested' },
+      screenshot: screenshotPresent ? { status: 'checked', cdp_method_present: true, capture: 'untested' } : unavailable(),
+      compile: untested(),
+    },
+  };
+}
+
+export async function discover({ _deps } = {}) {
+  const paths = await (_deps?.read || evaluate)(`
     (function() {
       var results = {};
       try {
@@ -82,8 +157,8 @@ export async function discover() {
         var ws = window.ChartApiInstance;
         var wsMethods = [];
         for (var k in ws) { if (typeof ws[k] === 'function') wsMethods.push(k); }
-        results.chartApiInstance = { available: !!ws, path: 'window.ChartApiInstance', methodCount: wsMethods.length, methods: wsMethods.slice(0, 30) };
-      } catch(e) { results.chartApiInstance = { available: false, error: e.message }; }
+        results.chartApiInstance = { legacy: true, available: !!ws, path: 'window.ChartApiInstance', methodCount: wsMethods.length, methods: wsMethods.slice(0, 30) };
+      } catch(e) { results.chartApiInstance = { legacy: true, available: false, error: e.message }; }
       try {
         var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
         var bwbMethods = [];
@@ -91,13 +166,14 @@ export async function discover() {
         results.bottomWidgetBar = { available: !!bwb, path: 'window.TradingView.bottomWidgetBar', methodCount: bwbMethods.length, methods: bwbMethods.slice(0, 20) };
       } catch(e) { results.bottomWidgetBar = { available: false, error: e.message }; }
       try {
-        var replay = window.TradingViewApi._replayApi;
-        results.replayApi = { available: !!replay, path: 'window.TradingViewApi._replayApi' };
-      } catch(e) { results.replayApi = { available: false, error: e.message }; }
+        var status = (${replayStatus})(window.TradingViewApi);
+        results.replayApi = { available: status === 'checked', path: 'window.TradingViewApi._replayApi', status, playback: 'untested' };
+      } catch(e) { results.replayApi = { available: false, status: 'unavailable', playback: 'untested', error: e.message }; }
       try {
+        results.pineEditorApi = { available: typeof window.TradingViewApi?.pineEditorApi === 'function', path: 'window.TradingViewApi.pineEditorApi' };
         var alerts = window.TradingViewApi._alertService;
-        results.alertService = { available: !!alerts, path: 'window.TradingViewApi._alertService' };
-      } catch(e) { results.alertService = { available: false, error: e.message }; }
+        results.alertService = { legacy: true, available: !!alerts, path: 'window.TradingViewApi._alertService' };
+      } catch(e) { results.alertService = { legacy: true, available: false, error: e.message }; }
       return results;
     })()
   `);
@@ -108,15 +184,15 @@ export async function discover() {
   return { success: true, apis_available: available, apis_total: total, apis: paths };
 }
 
-export async function uiState() {
-  const state = await evaluate(`
+export async function uiState({ _deps } = {}) {
+  const state = await (_deps?.read || evaluate)(`
     (function() {
       var ui = {};
       var bottom = document.querySelector('[class*="layout__area--bottom"]');
       ui.bottom_panel = { open: !!(bottom && bottom.offsetHeight > 50), height: bottom ? bottom.offsetHeight : 0 };
       var right = document.querySelector('[class*="layout__area--right"]');
       ui.right_panel = { open: !!(right && right.offsetWidth > 50), width: right ? right.offsetWidth : 0 };
-      var monacoEl = document.querySelector('.monaco-editor.pine-editor-monaco');
+      var monacoEl = Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).find(el => el.getClientRects().length && el.offsetWidth !== 0 && el.offsetHeight !== 0);
       ui.pine_editor = { open: !!monacoEl, width: monacoEl ? monacoEl.offsetWidth : 0, height: monacoEl ? monacoEl.offsetHeight : 0 };
       var stratPanel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]');
       ui.strategy_tester = { open: !!(stratPanel && stratPanel.offsetParent) };
@@ -168,10 +244,14 @@ export async function uiState() {
         ui.chart = { symbol: chart.symbol(), resolution: chart.resolution(), chartType: chart.chartType(), study_count: chart.getAllStudies().length };
       } catch(e) { ui.chart = { error: e.message }; }
       try {
-        var replay = window.TradingViewApi._replayApi;
-        function unwrap(v) { return (v && typeof v === 'object' && typeof v.value === 'function') ? v.value() : v; }
-        ui.replay = { available: unwrap(replay.isReplayAvailable()), started: unwrap(replay.isReplayStarted()) };
-      } catch(e) { ui.replay = { error: e.message }; }
+        ui.replay = { status: (${replayStatus})(window.TradingViewApi), playback: 'untested' };
+        if (ui.replay.status === 'checked') {
+          var replay = window.TradingViewApi._replayApi;
+          function unwrap(v) { return typeof v?.value === 'function' ? v.value() : v; }
+          ui.replay.available = unwrap(replay.isReplayAvailable());
+          ui.replay.started = unwrap(replay.isReplayStarted());
+        }
+      } catch(e) { ui.replay = { status: 'unavailable', playback: 'untested', error: e.message }; }
       return ui;
     })()
   `);

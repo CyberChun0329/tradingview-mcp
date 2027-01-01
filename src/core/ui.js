@@ -2,6 +2,7 @@
  * Core UI automation logic.
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { ensurePineEditorOpen } from './pine.js';
 
 export async function click({ by, value }) {
   const escaped = JSON.stringify(value);
@@ -29,144 +30,170 @@ export async function click({ by, value }) {
 }
 
 export async function openPanel({ panel, action }) {
-  const isBottomPanel = panel === 'pine-editor' || panel === 'strategy-tester';
-  if (isBottomPanel) {
-    const widgetName = panel === 'pine-editor' ? 'pine-editor' : 'backtesting';
-    const result = await evaluate(`
-      (function() {
-        var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-        if (!bwb) return { error: 'bottomWidgetBar not available' };
-        var panel = ${JSON.stringify(panel)};
-        var widgetName = ${JSON.stringify(widgetName)};
-        var action = ${JSON.stringify(action)};
-        var bottomArea = document.querySelector('[class*="layout__area--bottom"]');
-        var isOpen = !!(bottomArea && bottomArea.offsetHeight > 50);
-        if (panel === 'pine-editor') { var monacoEl = document.querySelector('.monaco-editor.pine-editor-monaco'); isOpen = isOpen && !!monacoEl; }
-        if (panel === 'strategy-tester') { var stratPanel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]'); isOpen = isOpen && !!(stratPanel && stratPanel.offsetParent); }
-        var performed = 'none';
-        if (action === 'open' || (action === 'toggle' && !isOpen)) {
-          if (panel === 'pine-editor') { if (typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab(); else if (typeof bwb.showWidget === 'function') bwb.showWidget(widgetName); }
-          else { if (typeof bwb.showWidget === 'function') bwb.showWidget(widgetName); }
-          performed = 'opened';
-        } else if (action === 'close' || (action === 'toggle' && isOpen)) {
-          // hideWidget(name) was removed in newer TradingView builds; fall back to
-          // close() (minimizes the bottom panel) and then hide() (hides the bar).
-          if (typeof bwb.hideWidget === 'function') bwb.hideWidget(widgetName);
-          else if (typeof bwb.close === 'function') bwb.close();
-          else if (typeof bwb.hide === 'function') bwb.hide();
-          performed = 'closed';
-        }
-        return { was_open: isOpen, performed: performed };
-      })()
-    `);
-    if (result && result.error) throw new Error(result.error);
-    return { success: true, panel, action, was_open: result?.was_open ?? false, performed: result?.performed ?? 'unknown' };
+  if (!['pine-editor', 'strategy-tester', 'watchlist', 'alerts', 'trading'].includes(panel) || !['open', 'close', 'toggle'].includes(action)) throw new Error('Invalid panel or action');
+  const state = async () => evaluate(`
+    (function() {
+      var panel = ${JSON.stringify(panel)};
+      function visible(el) { return !!(el && el.getClientRects().length && el.offsetWidth !== 0 && el.offsetHeight !== 0); }
+      if (panel === 'pine-editor') return Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).some(visible);
+      if (panel === 'strategy-tester') {
+        var bar = window.TradingView?.bottomWidgetBar;
+        if (!bar?.activeWidgetName || !bar.isVisible) return null;
+        // Desktop 4 keeps the tab strip visible when the report is minimized.
+        return bar.activeWidgetName() === 'backtesting' && bar.isVisible().value() === true &&
+          bar.mode?.().value() !== 'minimized';
+      }
+      var selectors = {
+        watchlist: '[data-name="base-watchlist-widget-button"], [data-name="base"], [aria-label="Watchlist"], [aria-label="Watchlist, details, and news"]',
+        alerts: '[data-name="alerts-button"], [data-name="alerts"], [aria-label="Alerts"]',
+        trading: '[data-name="trading-button"], [aria-label="Trading Panel"]'
+      };
+      var buttons = Array.from(document.querySelectorAll(selectors[panel])).filter(visible);
+      if (buttons.length !== 1) return null;
+      var btn = buttons[0];
+      var pressed = btn.getAttribute('aria-pressed');
+      var active = pressed === 'true' || btn.classList.contains('isActive') || /(?:^|\\s)(?:is)?active(?:-|\\s|$)/i.test(btn.className || '');
+      var right = document.querySelector('[class*="layout__area--right"]');
+      return !!(active && visible(right) && right.getBoundingClientRect().width > 50);
+    })()
+  `);
+  const wasOpen = await state();
+  if (wasOpen === null || wasOpen === undefined) throw new Error('Panel state cannot be identified.');
+  const wantOpen = action === 'toggle' ? !wasOpen : action === 'open';
+  if (wasOpen === wantOpen) return { success: true, panel, action, was_open: wasOpen, performed: wasOpen ? 'already_open' : 'already_closed' };
+  if (panel === 'pine-editor' && wantOpen) {
+    if (!await ensurePineEditorOpen()) throw new Error('Pine Editor could not be opened.');
   } else {
-    // Newer TV builds renamed the right-rail buttons (watchlist is now
-    // data-name="base", aria "Watchlist, details, and news"; alerts is
-    // data-name="alerts") — keep legacy selectors as fallbacks.
-    const selectorMap = {
-      'watchlist': { dataNames: ['base-watchlist-widget-button', 'base'], ariaLabels: ['Watchlist', 'Watchlist, details, and news'] },
-      'alerts': { dataNames: ['alerts-button', 'alerts'], ariaLabels: ['Alerts'] },
-      'trading': { dataNames: ['trading-button'], ariaLabels: ['Trading Panel'] },
-    };
-    const sel = selectorMap[panel];
-    const result = await evaluate(`
+    const performed = await evaluate(`
       (function() {
-        var dataNames = ${JSON.stringify(sel.dataNames)};
-        var ariaLabels = ${JSON.stringify(sel.ariaLabels)};
-        var action = ${JSON.stringify(action)};
-        var btn = null;
-        for (var d = 0; d < dataNames.length && !btn; d++) btn = document.querySelector('[data-name="' + dataNames[d] + '"]');
-        for (var a = 0; a < ariaLabels.length && !btn; a++) btn = document.querySelector('[aria-label="' + ariaLabels[a] + '"]');
-        if (!btn) return { error: 'Button not found for panel: ' + ${JSON.stringify(panel)} };
-        var isActive = btn.getAttribute('aria-pressed') === 'true' || btn.classList.contains('isActive') || btn.classList.toString().indexOf('active') !== -1 || btn.classList.toString().indexOf('Active') !== -1;
-        var rightArea = document.querySelector('[class*="layout__area--right"]');
-        var sidebarOpen = !!(rightArea && rightArea.offsetWidth > 50);
-        var isOpen = isActive && sidebarOpen;
-        var performed = 'none';
-        if (action === 'open' && !isOpen) { btn.click(); performed = 'opened'; }
-        else if (action === 'close' && isOpen) { btn.click(); performed = 'closed'; }
-        else if (action === 'toggle') { btn.click(); performed = isOpen ? 'closed' : 'opened'; }
-        else { performed = isOpen ? 'already_open' : 'already_closed'; }
-        return { was_open: isOpen, performed: performed };
+        var panel = ${JSON.stringify(panel)}, open = ${JSON.stringify(wantOpen)};
+        function visible(el) { return !!(el && el.getClientRects().length && el.offsetWidth !== 0 && el.offsetHeight !== 0); }
+        if (panel === 'pine-editor') {
+          var editors = Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).filter(visible);
+          if (editors.length !== 1) return false;
+          var api = window.TradingViewApi?._pineEditorApi;
+          var owners = [api?.getDialogFacade?.(), api?.getBottomFacade?.()].filter(f => f?._editorRef?.current?._editor?.getDomNode?.() === editors[0]);
+          if (owners.length !== 1 || owners[0].isModified?.() !== false) return false;
+          var container = editors[0].closest('[data-name="pine-dialog"], [role="dialog"], [data-name="pine-editor"], .pine-editor-container')
+            || editors[0].closest('.tv-script-widget')?.closest('[class*="panel-"]');
+          if (!container) return false;
+          var buttons = Array.from(container.querySelectorAll('button[aria-label="关闭"], button[aria-label="Close"], [role="button"][aria-label="Close"]')).filter(visible);
+          if (buttons.length !== 1) return false;
+          buttons[0].click(); return true;
+        }
+        if (panel === 'strategy-tester') {
+          var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
+          if (open && typeof bwb?.showWidget === 'function') { bwb.showWidget('backtesting'); return true; }
+          if (!open && typeof bwb?.close === 'function' && typeof bwb.activeWidgetName === 'function' && bwb.activeWidgetName() === 'backtesting' && bwb.isVisible().value() === true) { bwb.close(); return true; }
+          return false;
+        }
+        var selectors = {
+          watchlist: '[data-name="base-watchlist-widget-button"], [data-name="base"], [aria-label="Watchlist"], [aria-label="Watchlist, details, and news"]',
+          alerts: '[data-name="alerts-button"], [data-name="alerts"], [aria-label="Alerts"]',
+          trading: '[data-name="trading-button"], [aria-label="Trading Panel"]'
+        };
+        var buttons = Array.from(document.querySelectorAll(selectors[panel])).filter(visible);
+        if (buttons.length !== 1) return false;
+        buttons[0].click(); return true;
       })()
     `);
-    if (result && result.error) throw new Error(result.error);
-    return { success: true, panel, action, was_open: result?.was_open ?? false, performed: result?.performed ?? 'unknown' };
+    if (!performed) throw new Error('Panel control cannot be safely identified.');
   }
+  for (let i = 0; i < 20; i++) {
+    if (await state() === wantOpen) return { success: true, panel, action, was_open: wasOpen, performed: wantOpen ? 'opened' : 'closed' };
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error('Panel state could not be verified after the action.');
 }
 
 export async function fullscreen() {
-  const result = await evaluate(`
-    (function() {
-      var btn = document.querySelector('[data-name="header-toolbar-fullscreen"]');
-      if (!btn) return { found: false };
-      btn.click();
-      return { found: true };
+  const result = await evaluateAsync(`
+    (async function() {
+      var api = window.TradingViewApi, collection = api && api._chartWidgetCollection;
+      if (!collection || typeof collection.fullscreen !== 'function' || typeof collection.fullscreenable !== 'function') throw new Error('Fullscreen state unavailable.');
+      var before = collection.fullscreen().value();
+      if (typeof before !== 'boolean' || !collection.fullscreenable().value()) throw new Error('Fullscreen is unavailable.');
+      var method = before ? 'exitFullscreen' : 'startFullscreen';
+      if (typeof api[method] !== 'function') throw new Error('Fullscreen control unavailable.');
+      await api[method]();
+      for (var i = 0; i < 20; i++) {
+        if (collection.fullscreen().value() === !before) return { success: true, action: 'fullscreen_toggled' };
+        await new Promise(function(resolve) { setTimeout(resolve, 100); });
+      }
+      throw new Error('Fullscreen state could not be verified.');
     })()
   `);
-  if (!result || !result.found) throw new Error('Fullscreen button not found');
-  return { success: true, action: 'fullscreen_toggled' };
+  return result;
 }
 
 export async function layoutList() {
   const layouts = await evaluateAsync(`
     new Promise(function(resolve) {
+      var timer = setTimeout(function() { resolve({layouts: [], error: 'getSavedCharts timed out'}); }, 5000);
       try {
         window.TradingViewApi.getSavedCharts(function(charts) {
-          if (!charts || !Array.isArray(charts)) { resolve({layouts: [], source: 'internal_api', error: 'getSavedCharts returned no data'}); return; }
-          var result = charts.map(function(c) { return { id: c.id || c.chartId || null, name: c.name || c.title || 'Untitled', symbol: c.symbol || null, resolution: c.resolution || null, modified: c.timestamp || c.modified || null }; });
-          resolve({layouts: result, source: 'internal_api'});
+          clearTimeout(timer);
+          try {
+            if (!charts || !Array.isArray(charts)) { resolve({layouts: [], source: 'internal_api', error: 'getSavedCharts returned no data'}); return; }
+            var result = charts.map(function(c) { return { id: c.id ?? c.chartId ?? c.url ?? null, layout_uid: c.url ?? c.image_url ?? null, name: c.name || c.title || 'Untitled', symbol: c.symbol || null, resolution: c.resolution || null, modified: c.timestamp || c.modified || null }; });
+            resolve({layouts: result, source: 'internal_api'});
+          } catch(e) { resolve({layouts: [], source: 'internal_api', error: e.message}); }
         });
-        setTimeout(function() { resolve({layouts: [], source: 'internal_api', error: 'getSavedCharts timed out'}); }, 5000);
-      } catch(e) { resolve({layouts: [], source: 'internal_api', error: e.message}); }
+      } catch(e) { clearTimeout(timer); resolve({layouts: [], source: 'internal_api', error: e.message}); }
     })
   `);
-  return { success: true, layout_count: layouts?.layouts?.length || 0, source: layouts?.source, layouts: layouts?.layouts || [], error: layouts?.error };
+  if (layouts?.error || !Array.isArray(layouts?.layouts)) throw new Error(layouts?.error || 'Invalid layout list response');
+  return { success: true, layout_count: layouts.layouts.length, source: layouts.source, layouts: layouts.layouts };
 }
 
 export async function layoutSwitch({ name }) {
-  const escaped = JSON.stringify(name);
+  if (typeof name !== 'string' || !name.trim()) throw new Error('Layout name or ID is required.');
   const result = await evaluateAsync(`
     new Promise(function(resolve) {
+      var done = false;
+      function finish(value) { if (!done) { done = true; clearTimeout(timer); resolve(value); } }
+      var timer = setTimeout(function() { finish({error: 'Layout switch timed out or could not be verified; check the current chart and any dialog.'}); }, 6000);
       try {
-        var target = ${escaped};
-        if (/^\\d+$/.test(target)) { window.TradingViewApi.loadChartFromServer(target); resolve({success: true, method: 'loadChartFromServer', id: target, source: 'internal_api'}); return; }
-        window.TradingViewApi.getSavedCharts(function(charts) {
-          if (!charts || !Array.isArray(charts)) { resolve({success: false, error: 'getSavedCharts returned no data', source: 'internal_api'}); return; }
-          var match = null;
-          for (var i = 0; i < charts.length; i++) { var cname = charts[i].name || charts[i].title || ''; if (cname === target || cname.toLowerCase() === target.toLowerCase()) { match = charts[i]; break; } }
-          if (!match) { for (var j = 0; j < charts.length; j++) { var cn = (charts[j].name || charts[j].title || '').toLowerCase(); if (cn.indexOf(target.toLowerCase()) !== -1) { match = charts[j]; break; } } }
-          if (!match) { resolve({success: false, error: 'Layout "' + target + '" not found.', source: 'internal_api'}); return; }
-          var chartId = match.id || match.chartId;
-          window.TradingViewApi.loadChartFromServer(chartId);
-          resolve({success: true, method: 'loadChartFromServer', id: chartId, name: match.name || match.title, source: 'internal_api'});
+        var target = ${JSON.stringify(name)};
+        var api = window.TradingViewApi;
+        if (!api || typeof api.getSavedCharts !== 'function' || typeof api.loadChartFromServer !== 'function' || typeof api.hasChartChanges !== 'function' || typeof api.shouldBeSaved !== 'function' || typeof api.layoutId !== 'function') { finish({error: 'Layout API unavailable'}); return; }
+        api.getSavedCharts(function(charts) {
+          if (done) return;
+          try {
+            if (!Array.isArray(charts)) { finish({error: 'getSavedCharts returned no data'}); return; }
+            var matches = charts.filter(function(c) { return String(c.id ?? c.chartId ?? '') === target || String(c.url ?? c.image_url ?? '') === target || String(c.name ?? c.title ?? '').toLowerCase() === target.toLowerCase(); });
+            if (!matches.length && !/^\\d+$/.test(target)) {
+              matches = charts.filter(c => String(c.name ?? c.title ?? '').toLowerCase().includes(target.toLowerCase()));
+            }
+            if (matches.length !== 1) { finish({error: matches.length ? 'Layout name or ID is ambiguous.' : 'Layout not found.'}); return; }
+            var match = matches[0], id = match.id ?? match.chartId ?? match.url;
+            var uid = match.url ?? match.image_url ?? id;
+            if (id === null || id === undefined || String(id) === '') { finish({error: 'Layout has no ID.'}); return; }
+            var changes = api.hasChartChanges();
+            if ((typeof changes?.value === 'function' ? changes.value() : changes) !== false || api.shouldBeSaved() !== false) { finish({error: 'Current layout has unsaved changes or its state is unknown; save it before switching.'}); return; }
+            if (String(api.layoutId()) === String(uid)) { finish({success: true, id: id, name: match.name || match.title, source: 'internal_api', unchanged: true}); return; }
+            var loadResolved = false;
+            function verify() {
+              if (done) return;
+              try {
+                var dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(function(el) { return el.getClientRects().length; });
+                if (dialogs.some(function(el) { return /unsaved|discard|don.t save|open anyway|未保存|放弃更改|不保存/i.test(el.textContent || ''); })) { finish({error: 'Unsaved changes require user action; dialog left open.'}); return; }
+                var current = api.layoutId();
+                if (loadResolved && String(current) === String(uid)) { finish({success: true, id: id, name: match.name || match.title, source: 'internal_api'}); return; }
+                setTimeout(verify, 100);
+              } catch (e) { finish({error: 'Layout readback failed: ' + (e && e.message || String(e))}); }
+            }
+            // Desktop 4 takes the saved-chart record and exposes its URL token via layoutId().
+            var pending = api.loadChartFromServer(match.url ? match : id);
+            Promise.resolve(pending).then(function() { loadResolved = true; }, function(e) { finish({error: 'Layout load failed: ' + (e && e.message || String(e))}); });
+            setTimeout(verify, 100);
+          } catch (e) { finish({error: e.message}); }
         });
-        setTimeout(function() { resolve({success: false, error: 'getSavedCharts timed out', source: 'internal_api'}); }, 5000);
-      } catch(e) { resolve({success: false, error: e.message, source: 'internal_api'}); }
+      } catch (e) { finish({error: e.message}); }
     })
   `);
   if (!result?.success) throw new Error(result?.error || 'Unknown error switching layout');
-
-  // Handle "unsaved changes" confirmation dialog
-  await new Promise(r => setTimeout(r, 500));
-  const dismissed = await evaluate(`
-    (function() {
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/open anyway|don't save|discard/i.test(text)) {
-          btns[i].click();
-          return true;
-        }
-      }
-      return false;
-    })()
-  `);
-
-  if (dismissed) await new Promise(r => setTimeout(r, 1000));
-  return { success: true, layout: result.name || name, layout_id: result.id, source: result.source, action: 'switched', unsaved_dialog_dismissed: dismissed };
+  return { success: true, layout: result.name || name, layout_id: result.id, source: result.source, action: result.unchanged ? 'unchanged' : 'switched', unsaved_dialog_dismissed: false };
 }
 
 export async function keyboard({ key, modifiers }) {
@@ -297,6 +324,6 @@ export async function findElement({ query, strategy }) {
 }
 
 export async function uiEvaluate({ expression }) {
-  const result = await evaluate(expression);
+  const result = await evaluateAsync(expression);
   return { success: true, result };
 }

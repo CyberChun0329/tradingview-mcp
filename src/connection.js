@@ -2,6 +2,8 @@ import CDP from 'chrome-remote-interface';
 
 let client = null;
 let targetInfo = null;
+let selectedTargetId = null;
+let selectionVersion = 0;
 // Overridable via TV_CDP_HOST/TV_CDP_PORT (or CDP_HOST/CDP_PORT) env vars.
 // Default is 127.0.0.1, not localhost: on some Windows machines localhost
 // resolves to ::1 first, and Electron's --remote-debugging-port only listens on IPv4.
@@ -53,17 +55,32 @@ export function requireFinite(value, name) {
 let connecting;
 
 export async function getClient(deps) {
+  const version = selectionVersion;
   const cached = client;
   if (cached) {
     try {
-      await cached.Runtime.evaluate({ expression: '1', returnByValue: true });
-      if (cached === client) return cached;
-    } catch {
-      if (cached === client) await disconnect();
+      const location = await cached.Runtime.evaluate({ expression: 'location.href', returnByValue: true });
+      if (!isChartTarget({ type: 'page', id: selectedTargetId, url: location?.result?.value })) {
+        throw Object.assign(new Error('Selected tab is unavailable or no longer a chart.'), { code: 'CDP_NO_CHART' });
+      }
+      if (cached === client && version === selectionVersion) return cached;
+    } catch (err) {
+      if (cached === client && version === selectionVersion) {
+        client = null;
+        targetInfo = null;
+        await cached.close().catch(() => {});
+        if (err.code === 'CDP_NO_CHART') throw err;
+      }
     }
   }
-  // Concurrent reads during startup should share one socket.
-  return client || (connecting ??= connect(null, deps).finally(() => { connecting = null; }));
+  if (version !== selectionVersion) throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
+  if (!connecting || connecting.version !== version) {
+    const promise = attach(selectedTargetId, version, deps);
+    const entry = { version, promise };
+    connecting = entry;
+    promise.finally(() => { if (connecting === entry) connecting = null; }).catch(() => {});
+  }
+  return connecting.promise;
 }
 
 export function isChartTarget(target) {
@@ -84,28 +101,65 @@ export async function listTargets(port = CDP_PORT) {
   return targets;
 }
 
-export async function connect(targetId = null, { open = CDP, delay = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+// Explicit selection is recorded before any asynchronous work, including failure.
+export async function selectTarget(targetId, expectedVersion) {
+  if (expectedVersion !== undefined && expectedVersion !== selectionVersion) {
+    throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
+  }
+  if (!targetId) throw new Error('A target ID is required.');
+  selectedTargetId = targetId;
+  const version = ++selectionVersion;
+  const old = client;
+  client = null;
+  targetInfo = null;
+  if (old) await old.close().catch(() => {});
+  return version;
+}
+
+export async function connect(targetId = null, deps) {
+  const version = targetId === null ? selectionVersion : await selectTarget(targetId);
+  return attach(targetId ?? selectedTargetId, version, deps);
+}
+
+async function attach(targetId, version, { open = CDP, delay = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     let socket;
     let code = 'CDP_TARGET_LIST';
     try {
+      if (version !== selectionVersion) throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
       const targets = await listTargets();
-      const target = targetId ? targets.find(t => t.id === targetId) : targets.find(isChartTarget);
+      const target = targetId ? targets.find(t => t.id === targetId && isChartTarget(t)) : targets.find(isChartTarget);
       if (!target) {
         code = 'CDP_NO_CHART';
-        throw new Error(targetId ? 'Requested tab is no longer available.' : 'Open a TradingView chart tab.');
+        throw new Error(targetId ? 'Selected tab is unavailable or no longer a chart.' : 'Open a TradingView chart tab.');
       }
-
       code = 'CDP_ATTACH';
       socket = await open({ host: CDP_HOST, port: CDP_PORT, target: target.id });
       await socket.Runtime.enable();
       await socket.Page.enable();
       await socket.DOM.enable();
-      client = socket;
-      targetInfo = target;
-      return socket;
+      // Validate the attached page after the handshake without a second target-list request.
+      const location = await socket.Runtime.evaluate({ expression: 'location.href', returnByValue: true });
+      if (version !== selectionVersion) throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
+      if (!isChartTarget({ type: 'page', id: target.id, url: location?.result?.value })) {
+        code = 'CDP_NO_CHART';
+        throw new Error('Selected tab is unavailable or no longer a chart.');
+      }
+      if (client && client !== socket) {
+        await socket.close().catch(() => {});
+        socket = null;
+        if (version !== selectionVersion) throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
+      } else {
+        client = socket;
+        targetInfo = target;
+        selectedTargetId = target.id;
+      }
+      return client;
     } catch (err) {
-      if (socket) await socket.close().catch(() => {});
+      if (socket && socket !== client) await socket.close().catch(() => {});
+      if (err.code === 'CDP_SELECTION_CHANGED' || version !== selectionVersion) {
+        throw Object.assign(new Error('Tab selection changed.'), { code: 'CDP_SELECTION_CHANGED' });
+      }
       if (attempt < MAX_RETRIES) {
         await delay(BASE_DELAY * 2 ** (attempt - 1));
         continue;
@@ -121,9 +175,14 @@ export async function connect(targetId = null, { open = CDP, delay = ms => new P
   }
 }
 
-export async function reconnectTo(targetId) {
-  await disconnect();
-  return connect(targetId);
+export async function reconnectTo(targetId, deps, expectedVersion) {
+  const version = await selectTarget(targetId, expectedVersion);
+  return attach(targetId, version, deps);
+}
+
+// Read the current selection without implicitly attaching to the first chart.
+export function getSelectedTargetId() {
+  return selectedTargetId;
 }
 
 export async function getTargetInfo() {
@@ -162,6 +221,8 @@ export async function disconnect() {
   const old = client;
   client = null;
   targetInfo = null;
+  selectedTargetId = null;
+  selectionVersion++;
   if (old) await old.close().catch(() => {});
 }
 
@@ -189,8 +250,16 @@ export async function getBottomBar() {
   return verifyAndReturn(KNOWN_PATHS.bottomWidgetBar, 'Bottom Widget Bar');
 }
 
-export async function getReplayApi() {
-  return verifyAndReturn(KNOWN_PATHS.replayApi, 'Replay API');
+// Desktop loads the controller on demand. Passive diagnostics must not initialize it.
+export async function getReplayApi(read = evaluateAsync) {
+  const ready = await read(`(async () => {
+    const tv = window.TradingViewApi;
+    if (tv && tv._replayApi == null && typeof tv.replayApi === 'function') await tv.replayApi();
+    const replay = tv?._replayApi;
+    return typeof replay?.isReplayAvailable === 'function' && typeof replay?.isReplayStarted === 'function';
+  })()`);
+  if (!ready) throw new Error('Replay API not available on this chart.');
+  return KNOWN_PATHS.replayApi;
 }
 
 export async function getMainSeriesBars() {

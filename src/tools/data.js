@@ -18,31 +18,34 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_strategy_results', 'Get strategy performance metrics from Strategy Tester. Auto-opens the panel and auto-unhides a hidden strategy (TradingView never computes reports for hidden strategies); result includes unhidden_strategies when that happened.', {}, async () => {
-    try { return jsonResult(await core.getStrategyResults()); }
+  server.tool('data_get_strategy_results', 'Get available strategy performance metrics from Strategy Tester without changing panel or study visibility.', {}, async () => {
+    try { const result = await core.getStrategyResults(); return jsonResult(result, !result.success); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_trades', 'Get trade list from Strategy Tester. Auto-opens the panel and auto-unhides a hidden strategy.', {
+  server.tool('data_get_trades', 'Get available trade list from Strategy Tester without changing panel or study visibility.', {
     max_trades: z.coerce.number().optional().describe('Maximum trades to return'),
   }, async ({ max_trades }) => {
-    try { return jsonResult(await core.getTrades({ max_trades })); }
+    try { const result = await core.getTrades({ max_trades }); return jsonResult(result, !result.success); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('data_get_equity', 'Get equity curve data from Strategy Tester', {}, async () => {
-    try { return jsonResult(await core.getEquity()); }
+    try { const result = await core.getEquity(); return jsonResult(result, !result.success); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('quote_get', 'Get real-time quote data for a symbol (price, OHLC, volume). If symbol is provided and differs from the current chart, the chart is briefly switched to fetch the quote and then restored — adds ~1-2s and serializes parallel calls.', {
+  server.tool('quote_get', 'Read price, OHLC and volume from the latest chart bar, which may be delayed or in Replay. If symbol is provided and differs from the current chart, the chart is temporarily switched. Check restore for residual changes or failed restoration.', {
     symbol: z.string().optional().describe('Symbol to quote (blank = current chart symbol). Non-blank values cause a chart switch + restore.'),
   }, async ({ symbol }) => {
-    try { return jsonResult(await core.getQuote({ symbol })); }
+    try {
+      const result = await core.getQuote({ symbol });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('depth_get', 'Get order book / DOM (Depth of Market) data from the chart', {}, async () => {
+  server.tool('depth_get', 'Read explicitly identified bid or ask rows in a visible Depth of Market panel', {}, async () => {
     try { return jsonResult(await core.getDepth()); }
     catch (err) { return jsonResult({ success: false, error: err.message, hint: 'Open the DOM panel in TradingView before using this tool.' }, true); }
   });

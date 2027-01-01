@@ -19,29 +19,29 @@ export async function drawShape({ shape, point, point2, overrides: overridesRaw,
 
   const before = await evaluate(`${apiPath}.getAllShapes().map(function(s) { return s.id; })`);
 
+  let created;
   if (point2) {
     const p2time = requireFinite(point2.time, 'point2.time');
     const p2price = requireFinite(point2.price, 'point2.price');
-    await evaluate(`
+    created = await evaluate(`
       ${apiPath}.createMultipointShape(
         [{ time: ${p1time}, price: ${p1price} }, { time: ${p2time}, price: ${p2price} }],
         { shape: ${safeString(shape)}, overrides: ${overridesStr}, text: ${textStr} }
       )
-    `);
+    `, { awaitPromise: true });
   } else {
-    await evaluate(`
+    created = await evaluate(`
       ${apiPath}.createShape(
         { time: ${p1time}, price: ${p1price} },
         { shape: ${safeString(shape)}, overrides: ${overridesStr}, text: ${textStr} }
       )
-    `);
+    `, { awaitPromise: true });
   }
 
-  await new Promise(r => setTimeout(r, 200));
   const after = await evaluate(`${apiPath}.getAllShapes().map(function(s) { return s.id; })`);
-  const newId = (after || []).find(id => !(before || []).includes(id)) || null;
-  const result = { entity_id: newId };
-  return { success: true, shape, entity_id: result?.entity_id };
+  const newIds = (after || []).filter(id => !(before || []).includes(id));
+  const verified = newIds.length === 1 && (created === undefined || created === newIds[0]);
+  return { success: verified, shape, entity_id: verified ? newIds[0] : null, ...(!verified && { error: 'Drawing creation could not be uniquely verified.' }) };
 }
 
 export async function listDrawings() {
@@ -85,9 +85,10 @@ export async function getProperties({ entity_id }) {
   return { success: true, ...result };
 }
 
-export async function removeOne({ entity_id }) {
-  const apiPath = await _getChartApi();
-  const result = await _evaluate(`
+export async function removeOne({ entity_id, _deps }) {
+  const { evaluate, getChartApi } = _resolve(_deps);
+  const apiPath = await getChartApi();
+  const result = await evaluate(`
     (function() {
       var api = ${apiPath};
       var eid = ${safeString(entity_id)};
@@ -103,11 +104,13 @@ export async function removeOne({ entity_id }) {
     })()
   `);
   if (result?.error) throw new Error(result.error);
-  return { success: true, entity_id: result?.entity_id, removed: result?.removed, remaining_shapes: result?.remaining_shapes };
+  return { success: result?.removed === true, entity_id: result?.entity_id, removed: result?.removed, remaining_shapes: result?.remaining_shapes, ...(result?.removed !== true && { error: 'Drawing removal could not be verified.' }) };
 }
 
-export async function clearAll() {
-  const apiPath = await _getChartApi();
-  await _evaluate(`${apiPath}.removeAllShapes()`);
-  return { success: true, action: 'all_shapes_removed' };
+export async function clearAll({ _deps } = {}) {
+  const { evaluate, getChartApi } = _resolve(_deps);
+  const apiPath = await getChartApi();
+  await evaluate(`${apiPath}.removeAllShapes()`);
+  const remaining = await evaluate(`${apiPath}.getAllShapes().length`);
+  return { success: remaining === 0, action: 'all_shapes_removed', remaining_shapes: remaining, ...(remaining !== 0 && { error: 'Drawing removal could not be verified.' }) };
 }

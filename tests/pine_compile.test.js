@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
 import { createContext, runInContext } from 'node:vm';
 import { connect, disconnect } from '../src/connection.js';
-import { check, compile, getErrors, getSource, setSource, smartCompile } from '../src/core/pine.js';
+import { getConsole, newScript, openScript, save, listScripts, check, compile, getErrors, getSource, setSource, smartCompile } from '../src/core/pine.js';
 
 const sample = '//@version=6\nindicator("Fixture", overlay=true)\nplot(close)\n';
 const added = { id: 'idA', name: 'Fixture' };
@@ -33,9 +33,16 @@ async function fixture(t) {
   };
   s.buttons = [button];
   const panel = {
-    querySelectorAll: selector => selector.includes('consoleRow') ? s.logs.map(textContent => ({ textContent })) : s.buttons.filter(b => Object.entries(b.attributes).some(
-      ([name, value]) => selector.includes(`[${name}="${value}"]`)
-    )),
+    querySelectorAll(selector) {
+      if (selector.includes('consoleRow')) {
+        if (selector.includes('[class*="log-"]')) return [{ textContent: 'dialog-container' }];
+        if (selector.includes('table[class*="messages-"]')) return s.logs.map(textContent => ({ textContent }));
+        return [];
+      }
+      return s.buttons.filter(b => Object.entries(b.attributes).some(
+        ([name, value]) => selector.includes(`[${name}="${value}"]`)
+      ));
+    },
   };
   const container = { getClientRects: () => s.hidden ? [] : [{}], closest: () => panel, contains: () => false };
   const editor = {
@@ -60,12 +67,38 @@ async function fixture(t) {
     Date: { now: () => s.time },
     setTimeout: (fn, ms) => { s.time += ms; if (s.time === 200) s.logs.push(...s.complete.slice(1)); s.tick(); fn(); },
   });
+  s.desktop = () => {
+    const facade = {
+      _editorRef: { current: { _editor: editor, _monaco: { editor: api } } },
+      getScriptIdVersion: () => s.doc,
+      isModified: () => s.dirty,
+      isDraft: () => !s.doc,
+      openNewScript: () => { s.doc = null; s.source = sample; s.version++; },
+      openScript: data => { s.doc = data; s.source = sample; s.version++; },
+      saveScript: () => { s.dirty = false; s.doc.version++; },
+    };
+    delete container.__reactFiber$fixture;
+    const hiddenCopy = { getClientRects: () => [{}], offsetWidth: 0, offsetHeight: 0 };
+    context.document.querySelectorAll = () => [container, hiddenCopy];
+    s.doc = { scriptIdPart: 'saved-1', version: 2 };
+    s.dirty = false;
+    s.saved = [{ scriptIdPart: 'saved-2', version: 1, scriptName: 'Example' }];
+    s.write = () => { throw Error('Unexpected text replacement'); };
+    context.fetch = async () => Response.json(s.saved);
+    context.window.is_authenticated = true;
+    context.window.TradingViewApi._pineEditorApi = {
+      getDialogFacade: () => s.hidden ? null : facade,
+      openedScripts: () => ({ scripts: () => ({ value: () => s.openDocs || {} }) }),
+      open: opts => { s.hidden = false; s.openOpts = opts; if (opts?.scriptInfo?.newScriptType) facade.openNewScript(); },
+    };
+    return facade;
+  };
   const socket = {
     close: ok, DOM: { enable: ok }, Page: { enable: ok },
     Runtime: {
       enable: ok, evaluate: async ({expression}) => {
         if (s.disconnected) throw new Error('Lost test socket');
-        const value = await runInContext(expression, context);
+        const value = expression === 'location.href' ? 'https://www.tradingview.com/chart/fixture/' : await runInContext(expression, context);
         if (s.dropAfterEditorProbe && value === true) s.disconnected = true;
         return { result: { value: structuredClone(value) } };
       },
@@ -323,7 +356,7 @@ it('recognizes a same-ID update from Pine revision metadata without counting oth
 it('checks the online compiler response format using offline samples', async t => {
   let payload;
   const request = t.mock.method(globalThis, 'fetch', async () => Response.json(payload));
-  for (payload of [null, {}, { success: false }, { success: true, result: { errors2: 'invalid' } },
+  for (payload of [null, {}, { success: false }, { success: true, result: {} }, { success: true, result: { errors2: [null] } }, { success: true, result: { errors2: 'invalid' } },
     { success: true, error: { message: 'unexpected' }, result: {} }]) {
     const r = await check({ source: sample });
     assert.equal(r.code, 'PINE_INVALID_RESPONSE');
@@ -337,7 +370,9 @@ it('checks the online compiler response format using offline samples', async t =
   const bad = await check({ source: sample });
   assert.equal(bad.compiled, false);
   assert.equal(bad.errors[0].line, 3);
-  assert.equal(request.mock.callCount(), 7);
+  payload = { success: true, result: { functions2: [], types: [], enums: [] } };
+  assert.equal((await check({ source: sample })).compiled, true);
+  assert.equal(request.mock.callCount(), 10);
 });
 
 it('does not credit delayed output from a prior Apply to the current request', async t => {
@@ -368,21 +403,47 @@ it('does not allow concurrent calls to click Apply twice', async t => {
   assert.equal(s.clicks, 1);
 });
 
-it('does not attribute delayed messages to a busy transition alone', async t => {
+it('accepts a complete delayed receipt only after a click-time busy transition and chart proof', async t => {
   const s = await fixture(t);
   const [button] = s.buttons;
   const messages = s.complete;
   s.complete = [];
-  s.onClick = () => { button.attributes['aria-busy'] = 'true'; };
+  s.onClick = () => queueMicrotask(() => { button.attributes['aria-busy'] = 'true'; });
   s.tick = () => {
     if (s.time === 600) s.logs.push(...messages);
+    if (s.time === 800) s.studies = [added];
     if (s.time === 1200) button.attributes['aria-busy'] = 'false';
-    s.studies = [added];
   };
   const r = await compile();
-  assert.equal(r.status, 'unknown');
-  assert.equal(r.compiled, null);
+  assert.equal(r.status, 'verified');
+  assert.equal(r.compiled, true);
   assert.equal(s.clicks, 1);
+});
+
+it('reads Desktop 4 table rows and verifies a successful Add that stays disabled', async t => {
+  const s = await fixture(t);
+  const messages = ['06:18:22Compiling...', '06:18:23Compiled.', '06:18:23Added to chart.'];
+  s.logs = ['06:18:21Template opened'];
+  s.complete = [];
+  s.onClick = () => { s.buttons[0].disabled = true; };
+  s.tick = () => {
+    if (s.time === 200) { s.logs.push(...messages); s.studies = [added]; }
+  };
+  assert.equal((await compile()).status, 'verified');
+  assert.equal((await getConsole()).entry_count, 4);
+  assert.equal(s.clicks, 1);
+});
+
+it('does not attribute an earlier study to a delayed compile receipt', async t => {
+  const s = await fixture(t);
+  const messages = s.complete;
+  s.complete = [];
+  s.onClick = () => { s.buttons[0].disabled = true; };
+  s.tick = () => {
+    if (s.time === 200) s.studies = [added];
+    if (s.time === 600) { s.logs.push(...messages); s.buttons[0].disabled = false; }
+  };
+  assert.equal((await compile()).status, 'unknown');
 });
 
 it('requires a start during the click even if another task adds messages in a microtask', async t => {
@@ -410,4 +471,138 @@ it('accepts a completed prior run, then waits for the new busy control to settle
   assert.equal((await compile()).status, 'verified');
   assert.ok(s.time >= 1800);
   assert.equal(s.clicks, 1);
+});
+
+it('opens the floating Pine editor through its native API and reads only panel logs', async t => {
+  const s = await fixture(t);
+  s.desktop();
+  s.hidden = true;
+  s.logs = ['12:00:00 Compiling...'];
+  assert.equal((await getConsole()).entries[0].type, 'compile');
+  assert.equal((await newScript()).success, true);
+  assert.equal(s.doc, null);
+  await assert.rejects(save(), /draft manually/);
+});
+
+it('does not replace a dirty document or a native template that never changed', async t => {
+  const s = await fixture(t);
+  const f = s.desktop();
+  s.dirty = true;
+  await assert.rejects(newScript(), /Unsaved/);
+  await assert.rejects(openScript({ name: 'Example' }), /Unsaved/);
+  assert.equal(s.doc.scriptIdPart, 'saved-1');
+  s.dirty = false;
+  s.doc = null;
+  f.openNewScript = () => {};
+  await assert.rejects(newScript(), /not confirmed/);
+});
+
+it('opens a unique named script and verifies its version without injecting saved text', async t => {
+  const s = await fixture(t);
+  const f = s.desktop();
+  assert.equal((await openScript({ name: 'Example' })).script_id, 'saved-2');
+  s.saved[0].version++;
+  f.openScript = () => {};
+  await assert.rejects(openScript({ name: 'Example' }), /version not confirmed/);
+  s.saved.push({ ...s.saved[0], scriptIdPart: 'other' });
+  await assert.rejects(openScript({ name: 'Example' }), /Ambiguous/);
+  s.saved = { error: 'failure' };
+  await assert.rejects(listScripts(), /Unexpected/);
+});
+
+it('requires a newer version of the same document after explicit save', async t => {
+  const s = await fixture(t);
+  const f = s.desktop();
+  assert.equal((await save()).action, 'unchanged');
+  s.dirty = true;
+  assert.equal((await save()).version, 3);
+  s.dirty = true;
+  f.saveScript = () => { s.dirty = false; };
+  await assert.rejects(save(), /Save not confirmed/);
+  s.dirty = true;
+  f.saveScript = () => { s.dirty = false; s.doc = { scriptIdPart: 'other', version: 4 }; };
+  await assert.rejects(save(), /Save not confirmed/);
+});
+
+it('opens a cold editor with the native template request and no last-script fallback', async t => {
+  const s = await fixture(t);
+  s.desktop();
+  s.hidden = true;
+  s.openDocs = { old: true };
+  await assert.rejects(newScript(), /safely open/);
+  assert.equal(s.hidden, true);
+  s.openDocs = {};
+  assert.equal((await newScript()).success, true);
+  assert.equal(s.openOpts.scriptInfo.newScriptType, 'indicator');
+  assert.equal(s.doc, null);
+});
+
+it('does not trigger implicit Save through Update or modified named Add on Desktop 4', async t => {
+  const s = await fixture(t);
+  s.desktop();
+  s.dirty = true;
+  assert.equal((await compile()).code, 'PINE_SAVE_REQUIRED');
+  s.dirty = false;
+  s.buttons[0].attributes = { 'data-qa-id': 'update-script-on-chart' };
+  assert.equal((await compile()).code, 'PINE_SAVE_REQUIRED');
+  assert.equal(s.clicks, 0);
+});
+
+it('refuses stale Monaco content when a different document identity appears', async t => {
+  const s = await fixture(t);
+  const f = s.desktop();
+  f.openScript = data => { s.doc = data; };
+  await assert.rejects(openScript({ name: 'Example' }), /not confirmed/);
+});
+
+it('protects automatically reopened named and modified drafts from setSource', async t => {
+  const s = await fixture(t);
+  s.desktop();
+  s.hidden = true;
+  await assert.rejects(setSource({ source: 'replacement' }), /Refusing/);
+  assert.equal(s.source, sample);
+  s.hidden = true;
+  s.doc = null;
+  s.dirty = true;
+  await assert.rejects(setSource({ source: 'replacement' }), /Refusing/);
+  assert.equal(s.source, sample);
+  s.hidden = true;
+  s.dirty = false;
+  s.write = text => text;
+  assert.equal((await setSource({ source: 'replacement' })).success, true);
+});
+
+it('draft-only writes reject named or modified visible documents', async t => {
+  const s = await fixture(t);
+  s.desktop();
+  await assert.rejects(setSource({ source: 'replacement', draft_only: true }), /Refusing/);
+  s.doc = null;
+  s.dirty = true;
+  await assert.rejects(setSource({ source: 'replacement' }), /Refusing/);
+  await assert.rejects(setSource({ source: 'replacement', draft_only: true }), /Refusing/);
+  assert.equal(s.source, sample);
+});
+
+
+it('does not attribute asynchronous marker errors without a fresh error receipt', async t => {
+  const s = await fixture(t);
+  s.complete = [];
+  s.onClick = () => { s.buttons[0].attributes['aria-busy'] = 'true'; };
+  s.tick = () => {
+    if (s.time === 200) { s.logs.push('Compiling...'); s.markers = [error]; }
+    if (s.time === 400) s.buttons[0].attributes['aria-busy'] = 'false';
+  };
+  assert.equal((await compile()).status, 'unknown');
+});
+
+
+it('rejects delayed output after the click busy state has already settled', async t => {
+  const s = await fixture(t);
+  s.complete = [];
+  s.onClick = () => { s.buttons[0].attributes['aria-busy'] = 'true'; };
+  s.tick = () => {
+    if (s.time === 200) s.buttons[0].attributes['aria-busy'] = 'false';
+    if (s.time === 400) { s.logs.push('Compiling...', 'Compiled.', 'Added to chart.'); s.studies = [added]; }
+  };
+  assert.equal((await compile()).status, 'unknown');
 });

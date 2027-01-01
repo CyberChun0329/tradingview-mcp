@@ -24,10 +24,16 @@ register('alert', {
     ['delete', {
       description: 'Delete alerts',
       options: {
-        all: { type: 'boolean', description: 'Delete all alerts' },
+        all: { type: 'boolean', description: 'Delete all active alerts' },
         id: { type: 'string', description: 'Alert id to delete (from alert list)' },
       },
-      handler: (opts) => core.deleteAlerts({ delete_all: opts.all, alert_id: opts.id ? Number(opts.id) : undefined }),
+      handler: (opts, args) => {
+        // parseArgs treats "--all false" as true plus a positional argument.
+        if (args.length || Object.keys(opts).length !== 1 || (opts.all !== true && !/^\d+$/.test(opts.id))) {
+          throw new Error('Specify either --id ID or --all alone.');
+        }
+        return core.deleteAlerts({ delete_all: opts.all, alert_id: opts.id ? Number(opts.id) : undefined });
+      },
     }],
   ]),
 });

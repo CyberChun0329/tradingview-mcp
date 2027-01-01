@@ -42,7 +42,7 @@ export async function applyOnChart(findEditor, diagnostics, expectedHash) {
 
   const before = diagnostics(m);
   if (!before) return stop('PINE_DIAGNOSTICS_UNAVAILABLE', 'Cannot read compiler diagnostics.');
-  const panel = m.container.closest('.pine-editor-container, [data-name="pine-editor"], [role="dialog"], [class*="layout__area--bottom"]');
+  const panel = m.container.closest('.tv-script-widget, [data-name="pine-dialog"], .pine-editor-container, [data-name="pine-editor"], [role="dialog"], [class*="layout__area--bottom"]');
   const controls = panel?.querySelectorAll('[data-qa-id="add-script-to-chart"], [data-qa-id="update-script-on-chart"]') || [];
   const buttons = Array.from(controls).filter(b => {
     if (!b.matches('button, [role="button"]') || !b.getClientRects().length ||
@@ -69,7 +69,7 @@ export async function applyOnChart(findEditor, diagnostics, expectedHash) {
   });
   const original = studies();
   // Never treat an empty marker list or a pre-existing console message as completion.
-  const messages = () => Array.from(panel.querySelectorAll('[class*="consoleRow"], [class*="consoleLine"], [class*="log-"]'),
+  const messages = () => Array.from(panel.querySelectorAll('table[class*="messages-"] > tbody > tr, [class*="consoleRow"], [class*="consoleLine"], [class^="log-"], [class*=" log-"]'),
     row => row.textContent.trim());
   const stripTime = row => row.replace(/^(?:\d{4}-\d\d-\d\d\s+)?\d{1,2}:\d\d:\d\d(?:\s*[AP]M)?\s*/i, '');
   const isStart = line => /^(?:Compiling|正在编译|编译中)[.…。]*$/i.test(line);
@@ -84,15 +84,25 @@ export async function applyOnChart(findEditor, diagnostics, expectedHash) {
   }
   const button = buttons[0];
   const button_clicked = button.getAttribute('data-qa-id');
+  // Desktop 4 routes Update on a named script through saveScript().
+  // Add with unsaved edits can also open a save confirmation.
+  if ((m.facade || window.TradingViewApi?._pineEditorApi) && m.facade?.isDraft?.() !== true &&
+      (button_clicked === 'update-script-on-chart' || m.facade?.isModified?.() !== false)) {
+    return stop('PINE_SAVE_REQUIRED', 'Apply may save this named document. Use a separate draft or check the source with pine_check.');
+  }
   const unknown = (code, error) => ({ ...info, status: 'unknown', button_clicked, code, error });
   const start = Date.now();
   button.click();
-  // Correlate the start with the click in this browser task. A delayed
-  // completion from another operation must not be attributed to this request.
+  // Desktop 4 renders the disabled Apply button on the next UI turn.
+  // A late console line alone cannot establish which click started a run.
   const atClick = messages();
+  const busy = () => button.disabled === true || button.getAttribute('aria-disabled') === 'true' ||
+    button.getAttribute('aria-busy') === 'true';
   const startedHere = previous.every((line, i) => atClick[i] === line) &&
     atClick.slice(previous.length).map(stripTime).some(isStart);
-  let last, current;
+  if (!startedHere && !busy()) await new Promise(resolve => setTimeout(resolve, 0));
+  const busyAtClick = busy();
+  let last, current, asyncStartSeen = false;
   while (Date.now() - start < 10000) {
     await new Promise(resolve => setTimeout(resolve, 200));
     if (!sameBuffer()) return unknown('PINE_SOURCE_CHANGED', 'The editor or source changed after Apply. Check the chart before retrying.');
@@ -102,11 +112,17 @@ export async function applyOnChart(findEditor, diagnostics, expectedHash) {
 
     const rows = messages();
     const lines = rows.slice(previous.length).map(stripTime);
-    if (!startedHere || !atClick.every((line, i) => rows[i] === line) || lines.filter(isStart).length > 1) {
+    if ((!startedHere && !busyAtClick) || !previous.every((line, i) => rows[i] === line) ||
+        !atClick.every((line, i) => rows[i] === line) || lines.filter(isStart).length > 1) {
       return { ...current, ...unknown('PINE_UNCONFIRMED', 'Could not tie one compile start to this click. Inspect the chart before retrying.') };
     }
     const started = lines.findIndex(isStart);
-    if (started < 0) continue;
+    if (started < 0) {
+      if (!busy() || JSON.stringify(studies()) !== JSON.stringify(original)) {
+        return { ...current, ...unknown('PINE_UNCONFIRMED', 'Apply settled or the chart changed before the compile started.') };
+      }
+      continue;
+    }
     const compiled = lines.findIndex((line, i) => i > started && /^(?:Compiled|编译完成|编译成功)[.。]?$/i.test(line));
     const matches = studies().filter(s => s.id != null && title && s.name === title);
     const study = matches.length === 1 ? matches[0] : null;
@@ -116,13 +132,20 @@ export async function applyOnChart(findEditor, diagnostics, expectedHash) {
     const receipt = old ? updated : added;
     const applied = compiled > started && lines.slice(compiled + 1).some(line => receipt.test(line)) &&
       !lines.some(isError);
+    if (!startedHere && !asyncStartSeen) {
+      if (!busy() && !applied) return { ...current, ...unknown('PINE_UNCONFIRMED', 'Compile start was not observed while Apply was busy.') };
+      asyncStartSeen = true;
+    }
     const evidence = JSON.stringify([current, study, applied]);
-    const settled = last === evidence && button.getAttribute('aria-busy') !== 'true';
+    // Desktop can leave Add disabled after success. Only aria-busy
+    // explicitly signals ongoing work once receipts and a study agree.
+    const settled = last === evidence && button.getAttribute('aria-busy') !== 'true' &&
+      (!busy() || (applied && changed && !current.has_errors));
     last = evidence;
     if (!settled) continue;
     if (current.has_errors) {
       const isNew = err => !before.errors.some(old => old.line === err.line && old.column === err.column && old.message === err.message);
-      if (current.errors.some(isNew)) {
+      if (current.errors.some(isNew) && (startedHere || lines.slice(started + 1).some(isError))) {
         return { ...info, status: 'failed', code: 'PINE_COMPILE_ERROR', error: 'New compiler errors.', ...current, button_clicked };
       }
     } else if (applied && changed) {

@@ -12,26 +12,36 @@ export function registerTabTools(server) {
     layout: z.string().optional().describe('"new" for a blank new layout, or a saved layout name (substring match). Omit to leave the tab on the layout picker.'),
     name: z.string().optional().describe('Name for the new layout (used with layout: "new"; default "New layout")'),
   }, async ({ layout, name }) => {
-    try { return jsonResult(await core.newTab({ layout, name })); }
+    try {
+      const result = await core.newTab({ layout, name });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('layout_new', 'Create a new named blank chart layout (opens in a new tab)', {
     name: z.string().optional().describe('Layout name (default "New layout")'),
   }, async ({ name }) => {
-    try { return jsonResult(await core.newTab({ layout: 'new', name })); }
+    try {
+      const result = await core.newTab({ layout: 'new', name });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('tab_close', 'Close the current chart tab', {}, async () => {
-    try { return jsonResult(await core.closeTab()); }
+    try {
+      const result = await core.closeTab();
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('tab_switch', 'Switch to a chart tab by index', {
-    index: z.coerce.number().describe('Tab index (0-based, from tab_list)'),
-  }, async ({ index }) => {
-    try { return jsonResult(await core.switchTab({ index })); }
+  server.tool('tab_switch', 'Switch to a tab by index or stable tab ID', {
+    index: z.coerce.number().int().nonnegative().optional().describe('Tab index (0-based, from tab_list)'),
+    tab_id: z.string().optional().describe('Stable target ID from tab_list; provide either index or tab_id'),
+  }, async ({ index, tab_id }) => {
+    try { return jsonResult(await core.switchTab({ index, tab_id })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 }

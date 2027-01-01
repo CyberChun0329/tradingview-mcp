@@ -25,6 +25,27 @@
 > [!CAUTION]
 > 本项目经 Electron 调试接口使用 TradingView 未公开的内部接口。客户端更新可能导致相关功能失效。对稳定性有要求时，可固定已验证的 Desktop 版本。
 
+## v1.3.0 维护说明（未发布）
+
+保留全部 84 个工具的名称，未增加依赖。
+
+- 运行 `tv status --detailed` 或向 `tv_health_check` 传入 `{"detailed":true}`。成功表示图表接口有响应。报告分别列出窗格焦点、指标、编辑器元素和回放接口状态。检查不会打开编辑器、读取源码、截图或编译。
+- 回放诊断中的 `not_loaded` 表示 Desktop 具备加载入口，尚未初始化回放组件。直接调用回放工具（包括 `replay_status`）可以加载组件。只有 `replay_start` 会启动回放。
+- `tab_switch` 接受从 0 开始的 `index` 或 `tab_list` 返回的 `tab_id`，二选一。ID 在标签页关闭前有效。当前 MCP 会话丢失选中标签页后，需要重新选择。命令行为 `tv tab switch --tab-id ID`。
+- 指定品种的 `quote_get` 和 `batch_run` 核验目标数据序列，退出时复核原品种、周期和窗格。`pane_set_symbol` 保留指定品种，只恢复焦点。失败时查看 `restore.status` 和 `restore.after`。即便返回了有效数据，恢复仍可能失败。操作期间请避免手动切换图表。遇到意外状态时工具会停止，无法撤销联动窗格、脚本、指标或回放产生的变化。
+- `chart_set_symbol` 和 `chart_set_timeframe` 在无法验证目标序列时返回错误。批量操作逐项记录失败。请求等待渲染时会检查画布尺寸和加载状态，尺寸稳定仍不能证明画面内容正确。找不到指定图表或策略区域时，CDP 截图会报错，避免误截整个窗口。
+- `quote_get` 读取图表最后一根 K 线，时间可能受回放或延迟行情影响。批量 OHLCV 也直接读取图表 K 线，最后一根按时间、开、高、低、收、成交量排列。缺失的成交量返回 `null`。
+- 请先打开策略报告。切换图表后可能仍显示旧报告，批量读取要求有且仅有一份报告能确认交易所、品种和周期。Desktop 4.0.0 内置 MACD 策略报告缺少这些字段。可用 `data_get_strategy_results` 读取当前报告，若 `series_verified` 为 `false`，请手动核对品种和周期。
+- `layout_switch` 优先精确匹配 ID 或名称，其次使用只匹配一个布局的名称片段。有未保存更改时停止切换。`tab_close` 后请重新选择标签页。搜索指标时保持窗口可见。Desktop 4 将 `Moving Average Exponential` 改名为 `Exponential moving average`，实测两种名称都可添加。
+- 自选读取优先使用完整列表，屏幕外的行情可能为空。批量删除活动警报须单独使用 JSON 布尔值 `delete_all: true` 或 `tv alert delete --all`。写入结果未确认时，先检查再决定是否重试。
+- `pine_analyze` 对可识别的数组下标越界给出行列位置，支持 [Pine v6 负索引](https://www.tradingview.com/pine-script-docs/language/arrays/#negative-indexing)。它会跳过很多无法确定的情形，仍需另行验证编译和图表行为。
+
+### 手动验证回放
+
+选择后面还有多根历史 K 线的日期，用 `{"date":"YYYY-MM-DD"}` 调用 `replay_start`。保持自动播放关闭，每次调用一次 `replay_step`。回放时间必须向前推进，工具才会报告成功。若超时，先核对 `replay_status` 和图表，再决定是否重试。图表通常标记开盘时间，回放时钟可能显示该根 K 线的结束时间。
+
+`replay_stop` 会核对回放是否已停止。Desktop 可能把手动价格轴切换为自动缩放，请在测试前记录原视图，退出后再核对一次。
+
 ## 工作方式
 
 ```text
@@ -94,7 +115,7 @@ Claude Code 在本项目中工作时会读取 [CLAUDE.md](CLAUDE.md)。下表按
 | 分析当前图表 | 获取行情、指标值和 Pine 图形，再按需获取 K 线摘要和截图 |
 | 切换到 AAPL 日线 | `chart_set_symbol` → `chart_set_timeframe` |
 | 把这份 Pine 草稿应用到图表 | `pine_set_source` → `pine_smart_compile` → `pine_get_errors` |
-| 从指定日期开始历史回放 | `replay_start` → `replay_step` → `replay_trade` |
+| 从指定日期开始历史回放 | `replay_start` → `replay_step` → `replay_stop` |
 | 设置四图布局 | `pane_set_layout` → 对各窗格调用 `pane_set_symbol` |
 | 在 24500 画一条水平线 | 调用 `draw_shape`，形状选 `horizontal_line` |
 | 截取当前图表 | 调用 `capture_screenshot`，区域选 `chart` |
@@ -125,15 +146,17 @@ Claude Code 在本项目中工作时会读取 [CLAUDE.md](CLAUDE.md)。下表按
 
 ### 应用本地 Pine 草稿
 
+先在临时图表中用 `pine_new` 打开原生模板并核对草稿身份。`pine_open` 会核对已保存脚本的 ID 和版本。两者遇到可见的未保存修改都会停止。`pine_set_source` 检测到未保存的编辑时会拒绝写入。若需打开隐藏的编辑器，只会写入已确认没有改动的草稿。
+
 以本地文件为准，使用专供测试的编辑器和图表。先调用 `pine_set_source` 替换编辑器缓冲区并逐字核对回读。成功后，将返回的 `source_sha256` 作为 `expected_source_sha256` 传给 `pine_compile` 或 `pine_smart_compile`，择一调用一次即可。CLI 的对应命令如下，将 `HASH` 替换为实际摘要。
 
 ```bash
 node src/cli/index.js pine compile --expected-source-sha256 HASH
 ```
 
-也可准备 `scripts/current.pine`，再运行 `node scripts/pine_push.js`。脚本会替换编辑器内容，并将通过回读验证的摘要传给编译工具。
+也可准备 `scripts/current.pine`，再运行 `node scripts/pine_push.js`。脚本只替换未修改的草稿，并将通过回读验证的摘要传给编译工具。
 
-SHA-256 按 UTF-8 计算，CRLF 和 CR 统一为 LF。计数包含末尾换行，`char_count` 使用 JavaScript 字符串长度。应用操作会在同一页面复核完整源码、编辑器模型和当前图表，只点击一次已确认的应用控件。它不会调用保存、发布或快捷键回退。应用仍可能改变图表或在 Desktop 中留下草稿，需要由调用者清理。云端保存需单独授权。获得授权后可调用 `pine_save`。
+SHA-256 按 UTF-8 计算，CRLF 和 CR 统一为 LF。计数包含末尾换行，`char_count` 使用 JavaScript 字符串长度。应用操作会在同一页面复核完整源码、编辑器模型和当前图表，只点击一次已确认的应用控件。Desktop 4 更新已命名脚本时可能自动保存。检测到这条路径或已修改的命名脚本时，工具会返回 `PINE_SAVE_REQUIRED` 并停止。应用草稿仍可能让 TradingView 持久化草稿并改变图表。只需检查编译时可用 `pine_check`。`pine_save` 需单独授权，只用于已命名脚本，保存后核对 ID、版本变化和未保存状态。新草稿需手动命名。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -144,7 +167,7 @@ SHA-256 按 UTF-8 计算，CRLF 和 CR 统一为 LF。计数包含末尾换行�
 
 只有 `verified` 表示成功。其余状态在 MCP 中设置 `isError`，在 CLI 中返回非零退出码。摘要用来跨调用核对文本，不会锁定标签页或窗格。不传摘要时，应用只校验当前缓冲区。操作期间请保持图表和编辑器不变。
 
-工具检查点击时是否出现新的编译开始消息，并最多等待 10 秒确认结果。消息延迟、不可见或无法识别的控制台消息、动态生成的标题、同名指标，以及原地更新时缺少版本变化证据，都可能导致 `unknown`。离线测试会模拟这些情形。MCP 握手成功后，仍需在实际 Desktop 版本中验证编辑器界面是否兼容。
+工具最多等待 10 秒，核对新增的控制台消息和图表变化。若开始消息延迟出现，必须先观察到点击引起的忙碌状态。上图成功后，添加按钮仍可能保持禁用。不可见或无法识别的控制台消息、动态生成的标题、同名指标，以及原地更新时缺少版本变化证据，都可能导致 `unknown`。离线测试会模拟这些情形。MCP 握手成功后，仍需在实际 Desktop 版本中验证编辑器界面是否兼容。
 
 ## 命令行
 
@@ -182,7 +205,7 @@ npm test
 npm run lint
 ```
 
-`npm test` 运行离线单元测试，包括模拟 Desktop 启动和连接故障。`npm run test:online` 会将示例脚本发送给 TradingView 编译器。`npm run test:e2e` 使用实际 Desktop 会话，可能改变图表和编辑器，请在获准的隔离测试会话中运行。`npm run test:all` 同时包含离线、在线和端到端测试。
+`npm test` 运行离线单元测试，包括模拟 Desktop 启动和连接故障。`npm run test:online` 会将示例脚本发送给 TradingView 编译器。`npm run test:e2e` 使用实际 Desktop 会话，可能改变图表和编辑器，请在获准的临时会话中运行，只打开一张图表并关闭 Pine 文档。Desktop 可能自动保存图表更改。`npm run test:all` 同时包含离线、在线和端到端测试。
 
 ## 研究背景
 

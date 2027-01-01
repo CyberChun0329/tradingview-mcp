@@ -4,7 +4,9 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
+import { connect, disconnect } from '../src/connection.js';
 import { start, step, autoplay, stop, trade, status, VALID_AUTOPLAY_DELAYS } from '../src/core/replay.js';
 
 // ── Mock helpers ─────────────────────────────────────────────────────────
@@ -39,6 +41,52 @@ function mockDeps(responses = {}, sequence) {
   return { _deps: { evaluate, getReplayApi: mockGetReplayApi() }, evaluate };
 }
 
+describe('Replay controller loading', () => {
+  it('awaits the lazy controller and date selection over CDP, then reuses the controller', async t => {
+    let loads = 0, running = false, current = null;
+    const tv = {
+      _replayApi: null,
+      async replayApi() {
+        loads++;
+        await Promise.resolve();
+        this._replayApi = {
+          isReplayAvailable: () => ({ value: () => true }),
+          isReplayStarted: () => running,
+          currentDate: () => current,
+          showReplayToolbar() {},
+          async selectDate(ms) { await Promise.resolve(); current = ms / 1000; running = true; },
+          doStep() { current += 14400; },
+          stopReplay() { running = false; },
+        };
+        return this._replayApi;
+      },
+    };
+    const location = { href: 'https://www.tradingview.com/chart/example/' };
+    const enable = async () => {};
+    const evaluate = async ({ expression, awaitPromise }) => {
+      const value = runInNewContext(expression, { location, window: { TradingViewApi: tv } });
+      if (value?.then) assert.equal(awaitPromise, true, 'CDP must await page promises');
+      return { result: { value: await value } };
+    };
+    const socket = { Page: { enable }, DOM: { enable }, close: enable, Runtime: { enable, evaluate } };
+    t.mock.method(globalThis, 'fetch', async () => Response.json([{ type: 'page', id: 'test', url: location.href }]));
+    t.after(disconnect);
+    await connect('test', { open: async () => socket, delay: enable });
+    const first = await start({ date: '2026-03-15' });
+    assert.equal(first.current_date, 1773532800);
+    assert.equal((await step()).current_date, first.current_date + 14400);
+    assert.equal((await stop()).action, 'replay_stopped');
+    assert.equal(loads, 1);
+  });
+
+  it('fails cleanly for missing, incomplete or rejected controllers', async () => {
+    for (const tv of [{}, { replayApi: async () => ({}) }, { replayApi: async () => { throw Error('load failed'); } }]) {
+      const _deps = { evaluate: expr => runInNewContext(expr, { window: { TradingViewApi: tv } }) };
+      await assert.rejects(() => start({ _deps }), /Replay API not available|load failed/);
+    }
+  });
+});
+
 // ── start() ──────────────────────────────────────────────────────────────
 
 describe('start() — date selection and polling', () => {
@@ -55,11 +103,7 @@ describe('start() — date selection and polling', () => {
     assert.equal(result.replay_started, true);
     assert.equal(result.current_date, 1773532799);
     assert.equal(result.date, '2026-03-15');
-    // Verify selectDate was called with timestamp and .then()
-    const selectCall = evaluate.calls.find(c => c.includes('selectDate'));
-    assert.ok(selectCall, 'selectDate was called');
-    assert.ok(selectCall.includes('.then('), 'promise is awaited via .then()');
-    assert.ok(selectCall.includes('1773532800000') || selectCall.includes('177'), 'passes ms timestamp');
+    assert.ok(evaluate.calls.includes('window.__rp.selectDate(1773532800000)'));
   });
 
   it('calls selectFirstAvailableDate when no date given', async () => {
@@ -67,7 +111,7 @@ describe('start() — date selection and polling', () => {
       'isReplayAvailable': true,
       'showReplayToolbar': undefined,
       'selectFirstAvailableDate': undefined,
-      'isReplayStarted': true,
+      'isReplayStarted': call => call > 0,
       'currentDate': 946684800,
     });
     const result = await start({ _deps });
@@ -77,7 +121,7 @@ describe('start() — date selection and polling', () => {
   });
 
   it('throws on invalid date string', async () => {
-    const { _deps } = mockDeps({ 'isReplayAvailable': true, 'showReplayToolbar': undefined });
+    const { _deps, evaluate } = mockDeps({ 'isReplayAvailable': true });
     await assert.rejects(
       () => start({ date: 'not-a-date', _deps }),
       (err) => {
@@ -86,6 +130,7 @@ describe('start() — date selection and polling', () => {
         return true;
       },
     );
+    assert.equal(evaluate.calls.length, 0);
   });
 
   it('throws when replay not available', async () => {
@@ -106,15 +151,47 @@ describe('start() — date selection and polling', () => {
         return pollCount >= 3; // becomes true on 3rd poll
       }
       if (expr.includes('currentDate')) {
-        return pollCount >= 4 ? 1700000000 : null; // non-null on 4th poll
+        return pollCount >= 4 ? 1767225600 : null; // non-null on 4th poll
       }
       return undefined;
     };
     evaluate.calls = [];
     const result = await start({ date: '2026-01-01', _deps: { evaluate, getReplayApi: mockGetReplayApi() } });
     assert.equal(result.success, true);
-    assert.equal(result.current_date, 1700000000);
+    assert.equal(result.current_date, 1767225600);
     assert.ok(pollCount >= 4, 'polled multiple times');
+  });
+
+  it('rejects a stale clock without stopping an existing Replay', async t => {
+    t.mock.method(globalThis, 'setTimeout', fn => setImmediate(fn));
+    const { _deps, evaluate } = mockDeps({ isReplayAvailable: true, isReplayStarted: true, currentDate: 1700000000 });
+    await assert.rejects(start({ date: '2026-01-01', _deps }), /selected date/);
+    assert.ok(!evaluate.calls.some(e => e.includes('stopReplay')));
+  });
+
+  it('waits for the requested date on reselection, in seconds or milliseconds', async t => {
+    t.mock.method(globalThis, 'setTimeout', fn => setImmediate(fn));
+    for (const scale of [1, 1000]) {
+      let reads = 0;
+      const { _deps } = mockDeps({ isReplayAvailable: true, isReplayStarted: true,
+        currentDate: () => (++reads < 3 ? 1700000000 : 1767225600) * scale });
+      const r = await start({ date: '2026-01-01', _deps });
+      assert.equal(r.current_date, 1767225600 * scale);
+    }
+  });
+
+  it('does not accept a different time on the same day for an explicit instant', async t => {
+    t.mock.method(globalThis, 'setTimeout', fn => setImmediate(fn));
+    let clock = 1767225600;
+    const { _deps } = mockDeps({ isReplayAvailable: true, isReplayStarted: true, currentDate: () => clock += 60 });
+    await assert.rejects(start({ date: '2026-01-01T00:00:00Z', _deps }), /selected date/);
+  });
+
+  it('does not report success or stop an existing session if the date stays null', async t => {
+    t.mock.method(globalThis, 'setTimeout', fn => setImmediate(fn));
+    const { _deps, evaluate } = mockDeps({ isReplayAvailable: true, isReplayStarted: true, currentDate: null });
+    await assert.rejects(() => start({ _deps }), /failed to start/);
+    assert.ok(!evaluate.calls.some(expr => expr.includes('stopReplay')));
   });
 
   it('throws and stops replay when polling times out (never started)', async () => {
@@ -163,7 +240,13 @@ describe('step() — doStep and polling', () => {
     assert.equal(result.action, 'step');
   });
 
-  it('returns stale date if poll times out (date never changes)', async () => {
+  it('does not step if the date is missing', async () => {
+    const { _deps, evaluate } = mockDeps({ isReplayStarted: true, currentDate: null });
+    await assert.rejects(() => step({ _deps }), /not ready/);
+    assert.ok(!evaluate.calls.some(expr => expr.includes('doStep')));
+  });
+
+  it('rejects a stale date when the poll times out', async () => {
     const evaluate = async (expr) => {
       if (expr.includes('isReplayStarted')) return true;
       if (expr.includes('currentDate')) return 5000; // never changes
@@ -171,8 +254,7 @@ describe('step() — doStep and polling', () => {
       return undefined;
     };
     evaluate.calls = [];
-    const result = await step({ _deps: { evaluate, getReplayApi: mockGetReplayApi() } });
-    assert.equal(result.current_date, 5000);
+    await assert.rejects(() => step({ _deps: { evaluate, getReplayApi: mockGetReplayApi() } }), /did not advance/);
   });
 
   it('throws when replay not started', async () => {
@@ -259,7 +341,7 @@ describe('autoplay() — delay validation', () => {
 describe('stop()', () => {
   it('calls stopReplay when started', async () => {
     const { _deps, evaluate } = mockDeps({
-      'isReplayStarted': true,
+      'isReplayStarted': call => call === 0,
       'stopReplay': undefined,
     });
     const result = await stop({ _deps });
@@ -267,6 +349,11 @@ describe('stop()', () => {
     assert.equal(result.action, 'replay_stopped');
     const stopCall = evaluate.calls.find(c => c.includes('stopReplay'));
     assert.ok(stopCall, 'stopReplay was called');
+  });
+
+  it('rejects when the controller stays active', async () => {
+    const { _deps } = mockDeps({ isReplayStarted: true });
+    await assert.rejects(() => stop({ _deps }), /did not stop/);
   });
 
   it('returns already_stopped when not started', async () => {

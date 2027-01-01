@@ -7,7 +7,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
@@ -15,6 +15,23 @@ import { tmpdir } from 'os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI = join(__dirname, '..', 'src', 'cli', 'index.js');
+
+it('exits nonzero on a failed operation without a named error code', () => {
+  const probe = `import { register, run } from './src/cli/router.js';
+    register('probe', { handler: () => ({success: false, error: 'not verified'}) });
+    await run(['node', 'tv', 'probe']);`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: join(__dirname, '..'), encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stderr).error, 'not verified');
+});
+
+it('rejects misleading bulk alert flags before connecting', () => {
+  for (const flags of [['--all', 'false'], ['--all=false'], ['--all', '--id', '1'], ['--all', '--no-all']]) {
+    const r = run(['alert', 'delete', ...flags], { env: { ...process.env, TV_CDP_PORT: '0' } });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.stderr, /--all alone/);
+  }
+});
 
 function run(args, opts = {}) {
   try {

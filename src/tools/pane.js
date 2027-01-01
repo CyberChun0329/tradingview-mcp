@@ -22,11 +22,14 @@ export function registerPaneTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pane_set_symbol', 'Set the symbol on a specific pane by index', {
+  server.tool('pane_set_symbol', 'Set the symbol on a specific pane by index, then verify restoration of the previous focus', {
     index: z.coerce.number().describe('Pane index (0-based)'),
     symbol: z.string().describe('Symbol to set (e.g., NQ1!, ES1!, AAPL)'),
   }, async ({ index, symbol }) => {
-    try { return jsonResult(await core.setSymbol({ index, symbol })); }
+    try {
+      const result = await core.setSymbol({ index, symbol });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 }

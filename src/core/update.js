@@ -91,14 +91,14 @@ export async function update({ _deps } = {}) {
   }
 
   return {
-    success: true,
+    success: !depsWarning,
     updated: true,
     from_commit: before.slice(0, 8),
     to_commit: after.slice(0, 8),
     commits_pulled: behind,
     deps_installed: depsInstalled,
-    ...(depsWarning && { warning: depsWarning }),
+    ...(depsWarning && { warning: depsWarning, error: depsWarning }),
     restart_required: true,
-    note: 'Update applied. Restart the MCP server (reconnect it in your client) to load the new code — the running process still has the old version.',
+    note: depsWarning ? 'Code changed but dependency installation failed. Repair the installation before restarting.' : 'Update applied. Restart the MCP server (reconnect it in your client) to load the new code — the running process still has the old version.',
   };
 }

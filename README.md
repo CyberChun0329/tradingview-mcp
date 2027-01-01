@@ -25,6 +25,21 @@ This fork continues the work of `tradesdontlie/tradingview-mcp`. The original co
 > [!CAUTION]
 > This tool accesses undocumented internal TradingView APIs via the Electron debug interface. These can change or break without notice in any TradingView update. Pin your TradingView Desktop version if stability matters to you.
 
+## v1.3.0 maintenance notes (unreleased)
+
+The existing 84 tools keep their names. No new dependencies are required.
+
+- Run `tv status --detailed` or call `tv_health_check` with `{"detailed":true}` for one read-only report. Success means the chart API responded. Check the individual observations for pane focus, studies, the editor element and the Replay API. Screenshot capture and compilation stay untested. The report never opens an editor or reads its source.
+- A Replay status of `not_loaded` in diagnostics means Desktop has a loader but has yet to initialize the controller. Explicit Replay calls, including `replay_status`, can load it. Only `replay_start` starts a session. See [Replay Mode](#replay-mode) for a manual check.
+- To select a chart, pass either a zero-based `index` or a `tab_id` from `tab_list` to `tab_switch`. The ID lasts for that tab's lifetime. In a running MCP server, a lost selection requires an explicit new selection. The CLI equivalent is `tv tab switch --tab-id ID`.
+- `quote_get` with a symbol and `batch_run` verify the selected series, then check the original symbol, interval and pane on exit. `pane_set_symbol` keeps the requested symbol and restores focus only. Inspect `restore.status` and `restore.after` on failure. A result may contain valid data even if restoration failed. Avoid concurrent manual changes. The bridge stops on unexpected state and cannot undo linked-pane effects, scripts, studies or Replay actions.
+- `chart_set_symbol` and `chart_set_timeframe` return an error if the requested series cannot be verified. Batch failures are counted per item. A requested render wait checks canvas size and loading indicators before capture. Stable dimensions alone cannot prove which frame is visible. CDP capture fails if the requested chart or strategy region is missing, avoiding an unintended full-window image.
+- `quote_get` reports the latest chart bar. Its time may reflect Replay or a delayed feed. Batch OHLCV uses the same chart bars and keeps the last bar in time, open, high, low, close, volume order. Missing volume is `null`.
+- Open the strategy report first. A report can remain visible after a chart switch. Batch reads require exactly one report that identifies the exchange, symbol and interval. Desktop 4.0.0 omitted those fields in the built-in MACD strategy. Use `data_get_strategy_results` for the displayed metrics and check the series manually when `series_verified` is false.
+- `layout_switch` prefers an exact ID or name, then a unique name fragment. Unsaved changes block switching. After `tab_close`, select a tab again. Keep TradingView visible for indicator search. Desktop 4 renamed `Moving Average Exponential` to `Exponential moving average`. Both names work on the tested build.
+- Watchlist reads use the full list when available. Offscreen rows can have null quotes. To delete active alerts in bulk, use the JSON boolean `delete_all: true` or `tv alert delete --all` alone. Inspect any unconfirmed write before retrying.
+- `pine_analyze` reports line and column for likely mistakes with literal array bounds, including [Pine v6 negative indices](https://www.tradingview.com/pine-script-docs/language/arrays/#negative-indexing). It skips many uncertain cases. It cannot establish that a script compiles or works on a chart.
+
 ## How It Works
 
 The MCP server controls your local TradingView Desktop instance through Chrome DevTools Protocol (CDP). Tool discovery works with Desktop closed. Tools that control the chart need a live session.
@@ -196,7 +211,7 @@ Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project
 | "Give me a full analysis" | `quote_get` → `data_get_study_values` → `data_get_pine_lines` → `data_get_pine_labels` → `data_get_pine_tables` → `data_get_ohlcv` (summary) → `capture_screenshot` |
 | "Switch to AAPL daily" | `chart_set_symbol` → `chart_set_timeframe` |
 | "Write a Pine Script for..." | `pine_set_source` → `pine_smart_compile` → `pine_get_errors` |
-| "Start replay at March 1st" | `replay_start` → `replay_step` → `replay_trade` |
+| "Start replay at March 1st" | `replay_start` → `replay_step` → `replay_stop` |
 | "Set up a 4-chart grid" | `pane_set_layout` → `pane_set_symbol` for each pane |
 | "Draw a level at 24500" | `draw_shape` (horizontal_line) |
 | "Take a screenshot" | `capture_screenshot` |
@@ -211,7 +226,7 @@ The server registers 84 tools. Use the MCP client’s tool list for each input s
 |------|------------|-------------|
 | `chart_get_state` | First call — get symbol, timeframe, all indicator names + IDs | ~500B |
 | `data_get_study_values` | Read current RSI, MACD, BB, EMA values from all indicators | ~500B |
-| `quote_get` | Get latest price, OHLC, volume | ~200B |
+| `quote_get` | Read the latest chart bar, including its timestamp | ~200B |
 | `data_get_ohlcv` | Get price bars. Use `summary: true` for compact stats | 500B (summary) / 8KB (100 bars) |
 | `depth_get` | Read the open depth panel | Varies |
 | `data_get_indicator` | Read one study by entity ID | Varies |
@@ -251,7 +266,7 @@ For a specific indicator, pass a name filter such as `study_filter: "Profiler"`.
 | `pane_list` | List all panes with symbols and active state |
 | `pane_set_layout` | Change grid: `s`, `2h`, `2v`, `2x2`, `4`, `6`, `8` |
 | `pane_focus` | Focus a specific pane by index |
-| `pane_set_symbol` | Set symbol on any pane |
+| `pane_set_symbol` | Set a pane symbol and restore the previous focus |
 
 ### Tab Management
 
@@ -259,7 +274,7 @@ For a specific indicator, pass a name filter such as `study_filter: "Profiler"`.
 |------|-------------|
 | `tab_list` | List open chart tabs |
 | `tab_new` / `tab_close` | Open/close tabs |
-| `tab_switch` | Switch to a tab by index |
+| `tab_switch` | Select a tab by index or target ID |
 
 ### Pine Script Development
 
@@ -278,15 +293,14 @@ For a specific indicator, pass a name filter such as `study_filter: "Profiler"`.
 
 #### Applying a local draft
 
-Use a disposable editor and chart. Keep the local file authoritative. After `pine_set_source` succeeds, pass
+Start with `pine_new` on a disposable chart. It requests a native template and verifies the draft. `pine_open` verifies the saved document ID and version. Both refuse to replace visible edits. `pine_set_source` refuses known unsaved edits. When it opens a hidden editor, it requires a clean draft before writing. Keep the local file authoritative. After `pine_set_source` succeeds, pass
 its `source_sha256` to **one** compile tool as `expected_source_sha256`. The CLI equivalent is
 `tv pine compile --expected-source-sha256 HASH`. Without a digest, Apply checks the current buffer only.
-`node scripts/pine_push.js` performs both steps with `scripts/current.pine`. It replaces editor text.
+`node scripts/pine_push.js` performs both steps with `scripts/current.pine`. It requires a clean draft.
 
 Digests use UTF-8 with CRLF and CR normalized to LF. The counts include trailing newlines and use
 JavaScript string length for `char_count`. Apply rechecks the full text, model and chart in the same page.
-It clicks one identified Pine control and never invokes Save, Publish or a keyboard fallback.
-Applying a script can still change the chart or create a draft in Desktop. The caller owns cleanup.
+Desktop 4 can save a named script when you click Update. Apply stops with `PINE_SAVE_REQUIRED` when it detects that path or an edited named script. Applying a draft can still persist a draft through TradingView and change the chart. Use `pine_check` to compile a sample without applying it. `pine_save` requires a named document and separate authorization. It verifies the document ID, version change and clean editor. Name new drafts manually.
 
 | Status | Meaning |
 |---|---|
@@ -298,12 +312,16 @@ Applying a script can still change the chart or create a draft in Desktop. The c
 Only `verified` reports success. The other results set MCP `isError` and a nonzero CLI exit code.
 The current chart and editor are bound during each compile. The digest verifies text across calls.
 It does not lock a tab or pane between separate calls. Never switch charts mid-workflow.
-Apply checks for a new start message during the click and waits up to 10 seconds for the result.
-Delayed start messages, unrecognized or hidden console messages, computed titles,
+Apply waits up to 10 seconds for new console rows and a matching chart change. A delayed start requires a busy transition tied to the click. Desktop may leave Add disabled after success.
+Unrecognized or hidden messages, computed titles,
 duplicate study names, or a missing revision for an in-place update can leave the result unknown.
 Offline tests simulate these cases. A successful tool handshake alone cannot verify a Desktop build's editor UI.
 
 ### Replay Mode
+
+Pick a date with several historical bars ahead. Call `replay_start` with `{"date":"YYYY-MM-DD"}`, then call `replay_step` once per bar with autoplay off. Each successful step requires a later Replay timestamp. If a step times out, check `replay_status` and the chart before retrying. The Replay clock can show the end of a bar while the chart labels its opening time.
+
+`replay_stop` checks that Replay has stopped. Desktop may switch a manual price axis to automatic scaling. Record the original view before testing and check it again afterward.
 
 | Tool | Step |
 |------|------|
@@ -322,7 +340,7 @@ Offline tests simulate these cases. A successful tool handshake alone cannot ver
 | `draw_list` / `draw_get_properties` / `draw_remove_one` / `draw_clear` | Manage drawings |
 | `alert_create` / `alert_list` / `alert_delete` | Manage price alerts |
 | `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester) |
-| `batch_run` | Run action across multiple symbols/timeframes |
+| `batch_run` | Run actions, report item failures and restore the original chart |
 | `watchlist_get` / `watchlist_add` / `watchlist_add_bulk` / `watchlist_remove` | Read/modify watchlist |
 | `layout_list` / `layout_new` / `layout_switch` | Manage saved layouts |
 | `ui_open_panel` / `ui_fullscreen` / `ui_find_element` | Manage panels and find controls |
@@ -367,7 +385,7 @@ npm run lint
 ```
 
 Run `npm run test:online` only to send sample scripts to TradingView's compiler.
-`npm run test:e2e` uses a live Desktop and can change the chart and editor. Use an isolated test session with permission.
+`npm run test:e2e` uses a live Desktop and can change the chart and editor. Use an authorized disposable session with one chart and no open Pine documents. Desktop may autosave chart changes.
 `npm run test:all` includes both. Ordinary unit tests run neither.
 
 ## Architecture

@@ -4,8 +4,10 @@ import * as core from '../core/health.js';
 import { update } from '../core/update.js';
 
 export function registerHealthTools(server) {
-  server.tool('tv_health_check', 'Check CDP connection to TradingView and return current chart state', {}, async () => {
-    const result = await core.healthCheck();
+  server.tool('tv_health_check', 'Check CDP and current chart. Use detailed=true for one read-only compatibility report without capturing or compiling.', {
+    detailed: z.boolean().optional().describe('Include a read-only diagnostics report'),
+  }, async ({ detailed } = {}) => {
+    const result = await core.healthCheck({ detailed });
     return jsonResult(result, !result.success);
   });
 

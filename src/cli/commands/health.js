@@ -4,7 +4,8 @@ import { update } from '../../core/update.js';
 
 register('status', {
   description: 'Check CDP connection to TradingView',
-  handler: () => core.healthCheck(),
+  options: { detailed: { type: 'boolean', description: 'Include a read-only diagnostics report' } },
+  handler: (opts) => core.healthCheck({ detailed: opts.detailed }),
 });
 
 register('launch', {

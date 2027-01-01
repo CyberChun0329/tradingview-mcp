@@ -25,6 +25,7 @@ function mockDeps(overrides = {}) {
     _deps: {
       evaluate,
       evaluateAsync: evaluate,
+      chartSession: async () => ({ snapshot: async () => ({}), guarded: (_, expression) => evaluate(expression) }),
       waitForChartReady: async () => true,
       getChartApi: async () => 'window.__api',
       ...overrides,
@@ -158,6 +159,12 @@ describe('chart.js — sanitized evaluate calls', () => {
 
   it('setType validates chart type range 0-9', async () => {
     const { _deps } = mockDeps();
+    let type;
+    _deps.evaluate = async expr => {
+      const match = expr.match(/setChartType\((\d+)\)/);
+      if (match) type = Number(match[1]);
+      if (expr.endsWith('.chartType()')) return type;
+    };
     // Valid names
     for (const name of ['Candles', 'Line', 'Area', 'HeikinAshi']) {
       const r = await setType({ chart_type: name, _deps });
@@ -185,12 +192,6 @@ describe('chart.js — sanitized evaluate calls', () => {
     const { _deps, evaluate } = mockDeps();
     evaluate.calls.length = 0;
     // First evaluate call is getAllStudies (before), then createStudy, then getAllStudies (after)
-    const evalFn = async (expr) => {
-      evaluate.calls.push(expr);
-      if (expr.includes('getAllStudies')) return ['id1'];
-      return undefined;
-    };
-    _deps.evaluate = evalFn;
     await manageIndicator({ action: 'add', indicator: "Relative Strength Index", _deps });
     const createCall = evaluate.calls.find(c => c.includes('createStudy'));
     assert.ok(createCall, 'createStudy called');
@@ -199,7 +200,16 @@ describe('chart.js — sanitized evaluate calls', () => {
 
   it('manageIndicator remove uses safeString for entity_id', async () => {
     const { _deps, evaluate } = mockDeps();
-    await manageIndicator({ action: 'remove', entity_id: "abc123", _deps });
+    let found = true;
+    _deps.chartSession = async () => ({
+      snapshot: async () => ({}),
+      guarded: (_, expr) => {
+        evaluate.calls.push(expr);
+        if (expr.includes('removeEntity')) found = false;
+        return found;
+      },
+    });
+    assert.equal((await manageIndicator({ action: 'remove', entity_id: "abc123", _deps })).success, true);
     const call = evaluate.calls.find(c => c.includes('removeEntity'));
     assert.ok(call.includes('"abc123"'), 'entity_id via safeString');
   });

@@ -17,9 +17,13 @@ const CONDITION_TYPE_MAP = {
 
 export async function create({ condition, price, message }) {
   const p = requireFinite(price, 'price');
-  const condType = CONDITION_TYPE_MAP[String(condition || 'crossing').trim().toLowerCase()] || 'cross';
+  const key = String(condition ?? 'crossing').trim().toLowerCase();
+  const condType = Object.hasOwn(CONDITION_TYPE_MAP, key) && CONDITION_TYPE_MAP[key];
+  if (!condType) throw new Error('Unsupported alert condition: ' + condition);
 
-  return evaluate(`
+  const before = await list();
+  if (!before.success) return { success: false, error: 'Cannot verify alert creation: ' + before.error };
+  const created = await evaluate(`
     (function() {
       try {
         var ms = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget.model().mainSeries();
@@ -61,13 +65,22 @@ export async function create({ condition, price, message }) {
       }
     })()
   `);
+  if (!created?.success) return created;
+  if (created.alert_id == null) return { ...created, success: false, verified: false, error: 'Alert creation returned no id; outcome not verified' };
+  try {
+    const listed = await list();
+    const verified = listed.success && !before.alerts.some(a => String(a.alert_id) === String(created.alert_id)) && listed.alerts.some(a => String(a.alert_id) === String(created.alert_id));
+    return { ...created, success: !!verified, verified: !!verified, ...(!verified && { error: listed.error || 'Created alert not found in readback' }) };
+  } catch (err) {
+    return { ...created, success: false, verified: false, error: 'Alert readback failed: ' + err.message };
+  }
 }
 
 export async function list() {
   // Use pricealerts REST API — returns structured data with alert_id, symbol, price, conditions
   const result = await evaluateAsync(`
     fetch('https://pricealerts.tradingview.com/list_alerts', { credentials: 'include' })
-      .then(function(r) { return r.json(); })
+      .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function(data) {
         if (data.s !== 'ok' || !Array.isArray(data.r)) return { alerts: [], error: data.errmsg || 'Unexpected response' };
         return {
@@ -91,21 +104,28 @@ export async function list() {
       })
       .catch(function(e) { return { alerts: [], error: e.message }; })
   `);
-  return { success: true, alert_count: result?.alerts?.length || 0, source: 'internal_api', alerts: result?.alerts || [], error: result?.error };
+  if (!result || result.error || !Array.isArray(result.alerts)) return { success: false, source: 'internal_api', error: result?.error || 'Invalid alert list response' };
+  return { success: true, alert_count: result.alerts.length, source: 'internal_api', alerts: result.alerts };
 }
 
 export async function deleteAlerts({ delete_all, alert_ids, alert_id } = {}) {
+  // Reject ambiguous requests and never interpret non-booleans as consent.
+  if (delete_all != null && typeof delete_all !== 'boolean') return { success: false, error: 'delete_all must be a boolean' };
+  if (delete_all === true && (alert_id != null || (Array.isArray(alert_ids) && alert_ids.length))) {
+    return { success: false, error: 'Specify delete_all or alert IDs, not both' };
+  }
   // Resolve the set of alert ids to delete.
   let ids = [];
   if (Array.isArray(alert_ids)) ids = ids.concat(alert_ids);
   if (alert_id != null) ids.push(alert_id);
-  if (delete_all) {
-    const listed = await list();
-    ids = (listed.alerts || []).map((a) => a.alert_id);
-  }
-  ids = ids.filter((x) => x != null);
+  const listed = await list();
+  if (!listed.success) return { success: false, source: 'internal_api', error: 'Cannot list alerts: ' + listed.error };
+  if (delete_all === true) ids = listed.alerts.filter(a => a.active === true).map(a => a.alert_id);
+  ids = [...new Map(ids.filter(x => x != null).map(x => [String(x), x])).values()];
+  const missing = ids.filter(id => !listed.alerts.some(a => String(a.alert_id) === String(id)));
+  ids = ids.filter(id => !missing.includes(id));
   if (!ids.length) {
-    return { success: false, source: 'internal_api', error: delete_all ? 'No alerts to delete.' : 'Provide delete_all: true or an alert_id to delete.' };
+    return { success: false, source: 'internal_api', error: missing.length ? 'No requested alerts found.' : delete_all ? 'No alerts to delete.' : 'Provide delete_all: true or an alert_id to delete.', missing };
   }
 
   const result = await evaluate(`
@@ -122,7 +142,15 @@ export async function deleteAlerts({ delete_all, alert_ids, alert_id } = {}) {
     })()
   `);
   if (result && result.ok) {
-    return { success: true, source: 'internal_api', deleted_count: ids.length, alert_ids: ids };
+    try {
+      const listed = await list();
+      if (!listed.success) return { success: false, source: 'internal_api', alert_ids: ids, verified: false, error: 'Delete readback failed: ' + listed.error };
+      const remaining = ids.filter(id => listed.alerts.some(a => String(a.alert_id) === String(id)));
+      const deleted = ids.filter(id => !remaining.includes(id));
+      return { success: remaining.length === 0 && missing.length === 0, source: 'internal_api', deleted_count: deleted.length, alert_ids: ids, remaining, missing, verified: remaining.length === 0 };
+    } catch (err) {
+      return { success: false, source: 'internal_api', alert_ids: ids, verified: false, error: 'Delete readback failed: ' + err.message };
+    }
   }
   return { success: false, source: 'internal_api', alert_ids: ids, error: (result && (result.error || result.response)) || 'delete failed' };
 }

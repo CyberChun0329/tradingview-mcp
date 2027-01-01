@@ -11,14 +11,20 @@ export function registerChartTools(server) {
   server.tool('chart_set_symbol', 'Change the chart symbol', {
     symbol: z.string().describe('Symbol to set (e.g., BTCUSD, AAPL, ES1!, NYMEX:CL1!)'),
   }, async ({ symbol }) => {
-    try { return jsonResult(await core.setSymbol({ symbol })); }
+    try {
+      const result = await core.setSymbol({ symbol });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('chart_set_timeframe', 'Change the chart timeframe/resolution', {
     timeframe: z.string().describe('Timeframe (e.g., 1, 5, 15, 60, D, W, M)'),
   }, async ({ timeframe }) => {
-    try { return jsonResult(await core.setTimeframe({ timeframe })); }
+    try {
+      const result = await core.setTimeframe({ timeframe });
+      return jsonResult(result, !result.success);
+    }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -31,7 +37,7 @@ export function registerChartTools(server) {
 
   server.tool('chart_manage_indicator', 'Add or remove an indicator/study on the chart', {
     action: z.enum(['add', 'remove']).describe('Action: add or remove'),
-    indicator: z.string().optional().describe('Full indicator name (required for add): "Relative Strength Index", "MACD", "Volume", "Moving Average", "Bollinger Bands", "Moving Average Exponential". Short names like RSI/EMA do NOT work. Not needed for remove.'),
+    indicator: z.string().optional().describe('Full indicator name (required for add): "Relative Strength Index", "MACD", "Volume", "Moving Average", "Bollinger Bands", "Exponential moving average" (also accepts "Moving Average Exponential"). Short names like RSI/EMA do NOT work. Not needed for remove.'),
     entity_id: z.string().optional().describe('Entity ID (from chart_get_state). Required for remove.'),
     inputs: z.string().optional().describe('JSON string of input overrides for the indicator (e.g., \'{"length": 20}\')'),
   }, async ({ action, indicator, entity_id, inputs }) => {

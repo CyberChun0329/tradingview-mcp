@@ -11,9 +11,16 @@ import { applyOnChart, readDiagnostics } from './pine-compile.js';
 const FIND_MONACO = `
   (function findMonacoEditor() {
     var containers = Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco'))
-      .filter(node => node.getClientRects().length);
+      .filter(node => node.getClientRects().length && node.offsetWidth !== 0 && node.offsetHeight !== 0);
     if (containers.length !== 1) return null;
     var container = containers[0];
+    var api = window.TradingViewApi?._pineEditorApi;
+    for (const facade of [api?.getDialogFacade?.(), api?.getBottomFacade?.()]) {
+      const ref = facade?._editorRef?.current;
+      if (ref?._editor?.getDomNode?.() === container && ref._monaco?.editor) {
+        return { editor: ref._editor, env: ref._monaco, container, facade };
+      }
+    }
     var el = container;
     var fiberKey;
     for (var i = 0; i < 20; i++) {
@@ -46,27 +53,38 @@ const FIND_MONACO = `
  * Opens the Pine Editor panel and waits for Monaco to become available.
  * Returns true if editor is accessible, false on timeout.
  */
-export async function ensurePineEditorOpen(run = evaluate) {
+export async function ensurePineEditorOpen(run = evaluate, newScriptType) {
   const already = await run(`
     (function() {
       var m = ${FIND_MONACO};
       return m !== null;
     })()
   `);
-  if (already) return true;
+  if (already) return !newScriptType;
 
-  await run(`
-    (function() {
+  const opened = await run(`
+    (async function() {
       var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-      if (Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).some(node => node.getClientRects().length)) return;
+      if (Array.from(document.querySelectorAll('.monaco-editor.pine-editor-monaco')).some(node => node.getClientRects().length && node.offsetWidth !== 0 && node.offsetHeight !== 0)) return;
+      var api = window.TradingViewApi?.pineEditorApi?.() ?? window.TradingViewApi?._pineEditorApi;
+      const type = ${JSON.stringify(newScriptType)};
+      if (type) {
+        if (typeof api?.open !== 'function' || api.getDialogFacade?.() || api.getBottomFacade?.()) return false;
+        const docs = api.openedScripts?.()?.scripts?.()?.value?.();
+        if (!docs || Object.keys(docs).length || docs.size) return false;
+        await api.open({ placement: 'dialog', forceOpen: true, scriptInfo: { script: null, newScriptType: type } });
+        return true;
+      }
+      if (typeof api?.open === 'function') return api.open();
       if (typeof bwb?.activateScriptEditorTab === 'function') return bwb.activateScriptEditorTab();
-      if (typeof bwb?.showWidget === 'function') return bwb.showWidget('pine-editor');
+      if (typeof bwb?.showWidget === 'function' && bwb._widgetControllers?.has?.('scripteditor')) return bwb.showWidget('scripteditor');
       var btn = document.querySelector('[aria-label="Pine"]')
         || document.querySelector('[data-name="pine-dialog-button"]');
       if (btn) btn.click();
     })()
-  `);
+  `, { awaitPromise: true });
 
+  if (newScriptType && opened !== true) return false;
   for (let i = 0; i < 50; i++) {
     await new Promise(r => setTimeout(r, 200));
     const ready = await run(`(${FIND_MONACO}) !== null`);
@@ -77,111 +95,130 @@ export async function ensurePineEditorOpen(run = evaluate) {
 
 // ── Pure / offline functions ──
 
+// Replace comments and strings with spaces while preserving offsets for diagnostics.
+function maskPineLine(line) {
+  let result = '';
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      result += ' ';
+      if (c === '\\' && i + 1 < line.length) { result += ' '; i++; }
+      else if (c === quote) quote = null;
+    } else if (c === '/' && line[i + 1] === '/') {
+      result += ' '.repeat(line.length - i);
+      break;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      result += ' ';
+    } else result += c;
+  }
+  return result;
+}
+
+// Single-line calls only; nested delimiters do not separate arguments.
+function pineArgs(mask, original, open) {
+  const stack = [')'];
+  const args = [];
+  let start = open + 1;
+  const closing = { '(': ')', '[': ']', '{': '}' };
+  for (let i = start; i < mask.length; i++) {
+    const c = mask[i];
+    if (closing[c]) stack.push(closing[c]);
+    else if (c === stack[stack.length - 1]) {
+      stack.pop();
+      if (!stack.length) {
+        const last = original.slice(start, i).trim();
+        if (last || args.length) args.push(last);
+        return args;
+      }
+    } else if (c === ',' && stack.length === 1) {
+      args.push(original.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  return null;
+}
+
 export function analyze({ source }) {
   const lines = source.split('\n');
+  const masked = lines.map(maskPineLine);
   const diagnostics = [];
-
-  let isV6 = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('//@version=6')) { isV6 = true; break; }
-    if (trimmed.startsWith('//@version=')) break;
-    if (trimmed === '' || trimmed.startsWith('//')) continue;
-    break;
-  }
-
+  const versionMatch = lines.map((line, i) => ({ match: line.match(/^\s*\/\/@version\s*=\s*(\d+)\s*$/), i }))
+    .find(entry => entry.match);
+  const version = versionMatch ? Number(versionMatch.match[1]) : null;
   const arrays = new Map();
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const fromMatch = line.match(/(\w+)\s*=\s*array\.from\(([^)]*)\)/);
-    if (fromMatch) {
-      const name = fromMatch[1].trim();
-      const args = fromMatch[2].trim();
-      const size = args === '' ? 0 : args.split(',').length;
-      arrays.set(name, { name, size, line: i + 1 });
-      continue;
-    }
-    const newMatch = line.match(/(\w+)\s*=\s*array\.new(?:<\w+>|_\w+)\((\d+)?/);
-    if (newMatch) {
-      const name = newMatch[1].trim();
-      const size = newMatch[2] !== undefined ? parseInt(newMatch[2], 10) : null;
-      arrays.set(name, { name, size, line: i + 1 });
-    }
-  }
+  const uncertain = new Set();
 
+  // Sizes are only trusted for single-line, top-level declarations. Any known
+  // mutation, reassignment, or alias invalidates that size throughout the script.
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const pattern = /array\.(get|set)\(\s*(\w+)\s*,\s*(-?\d+)/g;
+    const line = masked[i];
+    const declaration = line.match(/^(?:(?:var|varip)\s+)?(?:(?:array<\w+>|\w+\[\])\s+)?(\w+)\s*=\s*array\.(from|new(?:<\w+>|_\w+))\s*\(/);
+    if (declaration) {
+      const args = pineArgs(line, lines[i], declaration[0].length - 1);
+      if (args) {
+        const size = declaration[2] === 'from' ? args.length :
+          args.length === 0 ? 0 : /^\d+$/.test(args[0]) ? Number(args[0]) : null;
+        if (arrays.has(declaration[1])) uncertain.add(declaration[1]);
+        arrays.set(declaration[1], { size, line: i });
+      }
+    }
+    for (const m of line.matchAll(/\barray\.(?:push|pop|shift|unshift|insert|remove|clear|concat)\s*\(\s*(\w+)\b/g)) uncertain.add(m[1]);
+    for (const m of line.matchAll(/\b(\w+)\s*(?:\.\s*(?:push|pop|shift|unshift|insert|remove|clear|concat)\s*\(|:=)/g)) uncertain.add(m[1]);
+    const alias = line.match(/\b\w+\s*(?::=|=)\s*(\w+)\s*$/);
+    if (alias) uncertain.add(alias[1]);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = masked[i];
+    // Indented statements may be guarded by conditions or run in a loop/function.
+    if (/^\s/.test(line)) continue;
+    const calls = /\barray\.(get|set)\s*\(/g;
     let match;
-    while ((match = pattern.exec(line)) !== null) {
-      const method = match[1];
-      const arrName = match[2];
-      const idx = parseInt(match[3], 10);
-      const info = arrays.get(arrName);
-      if (!info || info.size === null) continue;
-      if (idx < 0 || idx >= info.size) {
-        diagnostics.push({
-          line: i + 1, column: match.index + 1,
-          message: `array.${method}(${arrName}, ${idx}) — index ${idx} out of bounds (array size is ${info.size})`,
-          severity: 'error',
-        });
+    while ((match = calls.exec(line))) {
+      const args = pineArgs(line, lines[i], calls.lastIndex - 1);
+      if (!args || args.length < 2 || !/^\w+$/.test(args[0]) || !/^-?\d+$/.test(args[1])) continue;
+      const [name, indexText] = args;
+      const info = arrays.get(name);
+      const size = info?.size;
+      const index = Number(indexText);
+      if (size == null || info.line >= i || uncertain.has(name)) continue;
+      // Negative indexing support is version-dependent; with no version, do not guess.
+      if (index >= size || (index < 0 && version != null && (version < 6 || index < -size))) {
+        diagnostics.push({ line: i + 1, column: match.index + 1,
+          message: `array.${match[1]}(${name}, ${index}) — index ${index} out of bounds (array size is ${size})`, severity: 'error' });
+      }
+    }
+    const firstLast = /\b(\w+)\.(first|last)\s*\(\s*\)/g;
+    while ((match = firstLast.exec(line))) {
+      const name = match[1];
+      const info = arrays.get(name);
+      if (info?.size === 0 && info.line < i && !uncertain.has(name)) {
+        diagnostics.push({ line: i + 1, column: match.index + 1,
+          message: `${name}.${match[2]}() called on possibly empty array (known size 0)`, severity: 'warning' });
       }
     }
   }
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const firstLastPattern = /(\w+)\.(first|last)\(\)/g;
-    let match;
-    while ((match = firstLastPattern.exec(line)) !== null) {
-      const arrName = match[1];
-      if (arrName === 'array') continue;
-      const info = arrays.get(arrName);
-      if (info && info.size === 0) {
-        diagnostics.push({
-          line: i + 1, column: match.index + 1,
-          message: `${arrName}.${match[2]}() called on possibly empty array (declared with size 0)`,
-          severity: 'warning',
-        });
-      }
-    }
-  }
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (trimmed.includes('strategy.entry') || trimmed.includes('strategy.close')) {
-      let hasStrategyDecl = false;
-      for (const l of lines) {
-        if (l.trim().startsWith('strategy(')) { hasStrategyDecl = true; break; }
-      }
-      if (!hasStrategyDecl) {
-        diagnostics.push({
-          line: i + 1, column: 1,
-          message: 'strategy.entry/close used but no strategy() declaration found — did you mean to use indicator()?',
-          severity: 'error',
-        });
+  const hasStrategy = masked.some(line => /^\s*strategy\s*\(/.test(line));
+  if (!hasStrategy) {
+    for (let i = 0; i < masked.length; i++) {
+      const match = /\bstrategy\.(?:entry|close)\s*\(/.exec(masked[i]);
+      if (match) {
+        diagnostics.push({ line: i + 1, column: match.index + 1,
+          message: 'strategy.entry/close used but no strategy() declaration found — did you mean to use indicator()?', severity: 'error' });
         break;
       }
     }
   }
-
-  if (!isV6 && source.includes('//@version=')) {
-    const vMatch = source.match(/\/\/@version=(\d+)/);
-    if (vMatch && parseInt(vMatch[1]) < 5) {
-      diagnostics.push({
-        line: 1, column: 1,
-        message: `Script uses Pine v${vMatch[1]} — consider upgrading to v6 for latest features`,
-        severity: 'info',
-      });
-    }
+  if (version != null && version < 5) {
+    diagnostics.push({ line: versionMatch.i + 1, column: lines[versionMatch.i].indexOf('//@version') + 1,
+      message: `Script uses Pine v${version} — consider upgrading to v6 for latest features`, severity: 'info' });
   }
-
   return {
     success: true,
     issue_count: diagnostics.length,
     diagnostics,
-    note: diagnostics.length === 0 ? 'No static issues found. Compilation and chart application have not been tested.' : undefined,
+    note: 'Limited offline heuristics; dynamic values, control flow, mutations and multiline calls are not fully analyzed. Compilation and chart application have not been tested.',
   };
 }
 
@@ -215,7 +252,9 @@ export async function check({ source }) {
     errors.push({ message: result.error });
   } else {
     if (result?.error || result?.success !== true || !inner || typeof inner !== 'object' || Array.isArray(inner) ||
-        !Array.isArray(inner.errors2 ?? []) || !Array.isArray(inner.warnings2 ?? [])) {
+        !['errors2', 'warnings2', 'functions2'].some(key => Array.isArray(inner[key])) ||
+        ['errors2', 'warnings2'].some(key => key in inner && (!Array.isArray(inner[key]) ||
+          inner[key].some(d => typeof d?.message !== 'string')))) {
       return { success: false, compiled: null, code: 'PINE_INVALID_RESPONSE', error: 'Unrecognized compiler response.' };
     }
     for (const e of inner.errors2 ?? []) {
@@ -263,24 +302,35 @@ async function inEditor(expression, opts) {
   return run(expression, opts);
 }
 
-async function editorBuffer(source) {
-  const text = await inEditor(`
-    (function() {
-      const m = ${FIND_MONACO};
-      const model = m?.editor.getModel();
-      if (!model) return null;
-      const source = ${JSON.stringify(source)};
-      if (source !== undefined) {
-        const option = m.env.editor.EditorOption?.readOnly;
-        if (option != null && m.editor.getOption(option)) throw new Error('Pine editor is read-only.');
-        m.editor.setValue(source);
+async function editorBuffer(source, draftOnly = false) {
+  const client = await getClient();
+  const run = (js, options) => evaluateOn(client, js, options);
+  // The visibility check and write run in one page task so another document
+  // cannot be selected between the authorization check and replacement.
+  const access = guarded => `(function() {
+    const m = ${FIND_MONACO};
+    const model = m?.editor.getModel();
+    if (!model) return { available: false };
+    const source = ${JSON.stringify(source)};
+    if (source !== undefined) {
+      if (m.facade?.isModified?.() === true ||
+          (${JSON.stringify(guarded)} && (m.facade?.isDraft?.() !== true || m.facade?.isModified?.() !== false))) {
+        throw Error('Refusing to replace unconfirmed or unsaved Pine content.');
       }
-      if (model !== m.editor.getModel()) return null;
-      return m.editor.getValue();
-    })()
-  `);
-  if (typeof text !== 'string') throw new Error('Unable to verify the Pine editor model.');
-  return text;
+      const option = m.env.editor.EditorOption?.readOnly;
+      if (option != null && m.editor.getOption(option)) throw new Error('Pine editor is read-only.');
+      m.editor.setValue(source);
+    }
+    if (model !== m.editor.getModel()) throw Error('Pine editor model changed during access.');
+    return { available: true, text: m.editor.getValue() };
+  })()`;
+  let result = await run(access(draftOnly));
+  if (!result?.available) {
+    if (!await ensurePineEditorOpen(run)) throw Error('Could not locate a unique Pine editor.');
+    result = await run(access(true));
+  }
+  if (!result?.available || typeof result.text !== 'string') throw new Error('Unable to verify the Pine editor model.');
+  return result.text;
 }
 
 export async function getSource() {
@@ -288,9 +338,9 @@ export async function getSource() {
   return { success: true, source, ...sourceInfo(source) };
 }
 
-export async function setSource({ source }) {
+export async function setSource({ source, draft_only = false }) {
   if (typeof source !== 'string') throw new Error('Expected Pine source text.');
-  const text = await editorBuffer(source);
+  const text = await editorBuffer(source, draft_only);
   const info = sourceInfo(text);
   if (normalizeSource(text) !== normalizeSource(source)) {
     return { success: false, code: 'PINE_READBACK_MISMATCH', error: 'Full source readback differs from input.', ...info };
@@ -339,197 +389,110 @@ export async function getErrors() {
   return { success: true, ...result };
 }
 
-export async function save() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const c = await getClient();
-  await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
-  await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 's', code: 'KeyS' });
-  await new Promise(r => setTimeout(r, 800));
-
-  // Handle "Save Script" name dialog that appears for new/unsaved scripts
-  const dialogHandled = await evaluate(`
-    (function() {
-      var saveBtn = null;
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (text === 'Save' && btns[i].offsetParent !== null) {
-          // Check if it's in a dialog (not the Pine Editor save button)
-          var parent = btns[i].closest('[class*="dialog"], [class*="modal"], [class*="popup"], [role="dialog"]');
-          if (parent) { saveBtn = btns[i]; break; }
-        }
-      }
-      if (saveBtn) { saveBtn.click(); return true; }
-      return false;
-    })()
-  `);
-
-  if (dialogHandled) await new Promise(r => setTimeout(r, 500));
-
-  return { success: true, action: dialogHandled ? 'saved_with_dialog' : 'Ctrl+S_dispatched' };
-}
-
-export async function getConsole() {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const entries = await evaluate(`
-    (function() {
-      var results = [];
-      var rows = document.querySelectorAll('[class*="consoleRow"], [class*="log-"], [class*="consoleLine"]');
-      if (rows.length === 0) {
-        var bottomArea = document.querySelector('[class*="layout__area--bottom"]')
-          || document.querySelector('[class*="bottom-widgetbar-content"]');
-        if (bottomArea) {
-          rows = bottomArea.querySelectorAll('[class*="message"], [class*="log"], [class*="console"]');
-        }
-      }
-      if (rows.length === 0) {
-        var pinePanel = document.querySelector('.pine-editor-container')
-          || document.querySelector('[class*="pine-editor"]')
-          || document.querySelector('[class*="layout__area--bottom"]');
-        if (pinePanel) {
-          var allSpans = pinePanel.querySelectorAll('span, div');
-          for (var s = 0; s < allSpans.length; s++) {
-            var txt = allSpans[s].textContent.trim();
-            if (/^\\d{2}:\\d{2}:\\d{2}/.test(txt) || /error|warning|info/i.test(allSpans[s].className)) {
-              rows = Array.from(rows || []);
-              rows.push(allSpans[s]);
-            }
-          }
-        }
-      }
-      for (var i = 0; i < rows.length; i++) {
-        var text = rows[i].textContent.trim();
-        if (!text) continue;
-        var ts = null;
-        var tsMatch = text.match(/^(\\d{4}-\\d{2}-\\d{2}\\s+)?\\d{2}:\\d{2}:\\d{2}/);
-        if (tsMatch) ts = tsMatch[0];
-        var type = 'info';
-        var cls = rows[i].className || '';
-        if (/error/i.test(cls) || /error/i.test(text.substring(0, 30))) type = 'error';
-        else if (/compil/i.test(text.substring(0, 40))) type = 'compile';
-        else if (/warn/i.test(cls)) type = 'warning';
-        results.push({ timestamp: ts, type: type, message: text });
-      }
-      return results;
-    })()
-  `);
-
-  return { success: true, entries: entries || [], entry_count: entries?.length || 0 };
-}
-
-export async function newScript({ type }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const typeMap = { indicator: 'indicator', strategy: 'strategy', library: 'library' };
-  const templates = {
-    indicator: '//@version=6\nindicator("My script")\nplot(close)',
-    strategy: '//@version=6\nstrategy("My strategy", overlay=true)\n',
-    library: '//@version=6\n// @description TODO: add library description here\nlibrary("MyLibrary")\n',
+// Only the native editor can change the document identity. Replacing the
+// Monaco text would leave the old script ID attached to the new source.
+/* global window */
+async function changeDocument(find, op, target) {
+  const m = find(), f = m?.facade;
+  if (!f || typeof f.getScriptIdVersion !== 'function' || !m.editor.getModel()) throw Error('Cannot verify Pine document identity.');
+  const doc = () => f.getScriptIdVersion();
+  const current = () => {
+    const next = find();
+    return next?.facade === f && next.editor === m.editor;
   };
+  if (op === 'verify-new') {
+    if (f.isDraft?.() !== true || doc()?.scriptIdPart ||
+        !new RegExp('^\\s*' + target + '\\s*\\(', 'm').test(m.editor.getValue())) throw Error('Pine template not confirmed.');
+    return { success: true, type: target, action: 'new_script_created', template: target };
+  }
+  if (op === 'save') {
+    const id = doc()?.scriptIdPart, version = doc()?.version;
+    if (!id || version == null || f.isDraft?.() !== false || window.is_authenticated !== true) throw Error('Name and save a draft manually first.');
+    if (f.isModified?.() === false) return { success: true, action: 'unchanged', script_id: id, version };
+    if (f.isModified?.() !== true || typeof f.saveScript !== 'function') throw Error('Pine save unavailable.');
+    const text = m.editor.getValue();
+    await f.saveScript();
+    const after = doc();
+    if (!current() || after?.scriptIdPart !== id || after.version == null || String(after.version) === String(version) ||
+        f.isModified() !== false || m.editor.getValue() !== text) throw Error('Save not confirmed. Check the editor before retrying.');
+    return { success: true, action: 'saved', script_id: id, version: after.version };
+  }
+  if (f.isModified?.() !== false) throw Error('Unsaved Pine changes or unknown state. Nothing replaced.');
+  if (op === 'new') {
+    const model = m.editor.getModel(), version = model.getVersionId();
+    await f.openNewScript(target);
+    const next = find();
+    if (next?.editor.getModel() === model && model.getVersionId() === version) throw Error('Pine template not confirmed.');
+    return changeDocument(find, 'verify-new', target);
+  }
+  const beforeModel = m.editor.getModel(), beforeVersion = beforeModel.getVersionId();
+  const beforeId = doc()?.scriptIdPart, beforeDocVersion = doc()?.version;
+  await f.openScript({ scriptIdPart: target.id, version: target.version });
+  const next = find(), loaded = next?.facade?.getScriptIdVersion?.();
+  if (loaded?.scriptIdPart !== target.id || String(loaded.version) !== String(target.version) || !next.editor.getModel() ||
+      ((beforeId !== target.id || String(beforeDocVersion) !== String(target.version)) &&
+       next.editor.getModel() === beforeModel && beforeModel.getVersionId() === beforeVersion)) throw Error('Pine document ID or version not confirmed.');
+  return { success: true, name: target.name, script_id: target.id, lines: next.editor.getValue().split('\n').length, source: 'internal_api', opened: true };
+}
 
-  const template = templates[type] || templates.indicator;
+function nativeDocument(op, target) {
+  return inEditor(`(${changeDocument})(() => ${FIND_MONACO}, ${JSON.stringify(op)}, ${JSON.stringify(target)})`, { awaitPromise: true });
+}
 
-  // Simply set the source to a new template — this is the most reliable approach
-  const escaped = JSON.stringify(template);
-  const set = await evaluate(`
-    (function() {
-      var m = ${FIND_MONACO};
-      if (!m) return false;
-      m.editor.setValue(${escaped});
-      return true;
-    })()
-  `);
+export async function save() {
+  return nativeDocument('save');
+}
 
-  if (!set) throw new Error('Monaco editor not found. Ensure Pine Editor is open.');
-
-  return { success: true, type, action: 'new_script_created', template: typeMap[type] };
+export async function newScript({ type = 'indicator' } = {}) {
+  if (!['indicator', 'strategy', 'library'].includes(type)) throw Error('Unknown Pine template.');
+  const client = await getClient();
+  const run = (js, options) => evaluateOn(client, js, options);
+  const active = await run(`(${FIND_MONACO}) !== null`);
+  if (!active && !await ensurePineEditorOpen(run, type)) throw Error('Cannot safely open a fresh Pine template.');
+  return run(`(${changeDocument})(() => ${FIND_MONACO}, ${JSON.stringify(active ? 'new' : 'verify-new')}, ${JSON.stringify(type)})`, { awaitPromise: true });
 }
 
 export async function openScript({ name }) {
-  const editorReady = await ensurePineEditorOpen();
-  if (!editorReady) throw new Error('Could not open Pine Editor.');
-
-  const escapedName = JSON.stringify(name.toLowerCase());
-
-  const result = await evaluateAsync(`
-    (function() {
-      var target = ${escapedName};
-      return fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
-        .then(function(r) { return r.json(); })
-        .then(function(scripts) {
-          if (!Array.isArray(scripts)) return {error: 'pine-facade returned unexpected data'};
-          var match = null;
-          for (var i = 0; i < scripts.length; i++) {
-            var sn = (scripts[i].scriptName || '').toLowerCase();
-            var st = (scripts[i].scriptTitle || '').toLowerCase();
-            if (sn === target || st === target) { match = scripts[i]; break; }
-          }
-          if (!match) {
-            for (var j = 0; j < scripts.length; j++) {
-              var sn2 = (scripts[j].scriptName || '').toLowerCase();
-              var st2 = (scripts[j].scriptTitle || '').toLowerCase();
-              if (sn2.indexOf(target) !== -1 || st2.indexOf(target) !== -1) { match = scripts[j]; break; }
-            }
-          }
-          if (!match) return {error: 'Script "' + target + '" not found. Use pine_list_scripts to see available scripts.'};
-
-          var id = match.scriptIdPart;
-          var ver = match.version || 1;
-          return fetch('https://pine-facade.tradingview.com/pine-facade/get/' + id + '/' + ver, { credentials: 'include' })
-            .then(function(r2) { return r2.json(); })
-            .then(function(data) {
-              var source = data.source || '';
-              if (!source) return {error: 'Script source is empty', name: match.scriptName || match.scriptTitle};
-              var m = ${FIND_MONACO};
-              if (m) {
-                m.editor.setValue(source);
-                return {success: true, name: match.scriptName || match.scriptTitle, id: id, lines: source.split('\\n').length};
-              }
-              return {error: 'Monaco editor not found to inject source', name: match.scriptName || match.scriptTitle};
-            });
-        })
-        .catch(function(e) { return {error: e.message}; });
-    })()
-  `);
-
-  if (result?.error) {
-    throw new Error(result.error);
-  }
-
-  return { success: true, name: result.name, script_id: result.id, lines: result.lines, source: 'internal_api', opened: true };
+  const query = name.trim().toLowerCase();
+  if (!query) throw Error('A Pine script name is required.');
+  const { scripts } = await listScripts();
+  const matches = exact => scripts.filter(s => [s.name, s.title].some(x =>
+    x && (exact ? x.toLowerCase() === query : x.toLowerCase().includes(query))));
+  const exact = matches(true);
+  const found = exact.length ? exact : matches(false);
+  if (found.length !== 1) throw Error(found.length ? 'Ambiguous Pine script name.' : 'Pine script not found.');
+  if (!found[0].id || found[0].version == null) throw Error('Missing Pine script ID or version.');
+  return nativeDocument('open', found[0]);
 }
 
 export async function listScripts() {
   const scripts = await evaluateAsync(`
     fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
-      .then(function(r) { return r.json(); })
-      .then(function(data) {
-        if (!Array.isArray(data)) return {scripts: [], error: 'Unexpected response from pine-facade'};
-        return {
-          scripts: data.map(function(s) {
-            return {
-              id: s.scriptIdPart || null,
-              name: s.scriptName || s.scriptTitle || 'Untitled',
-              title: s.scriptTitle || null,
-              version: s.version || null,
-              modified: s.modified || null,
-            };
-          })
-        };
+      .then(async r => {
+        if (!r.ok) throw Error('Pine list returned HTTP ' + r.status);
+        const data = await r.json();
+        if (!Array.isArray(data)) throw Error('Unexpected Pine list response.');
+        return data.map(s => ({ id: s.scriptIdPart, name: s.scriptName || s.scriptTitle || 'Untitled',
+          title: s.scriptTitle || null, version: s.version ?? null, modified: s.modified || null }));
       })
-      .catch(function(e) { return {scripts: [], error: e.message}; })
   `);
+  if (!Array.isArray(scripts)) throw Error('Pine list unavailable.');
+  return { success: true, scripts, count: scripts.length, source: 'internal_api' };
+}
 
-  return {
-    success: true,
-    scripts: scripts?.scripts || [],
-    count: scripts?.scripts?.length || 0,
-    source: 'internal_api',
-    error: scripts?.error,
-  };
+export async function getConsole() {
+  const lines = await inEditor(`(() => {
+    const m = ${FIND_MONACO};
+    const panel = m?.container.closest('.tv-script-widget, [data-name="pine-dialog"], .pine-editor-container, [data-name="pine-editor"], [role="dialog"], [class*="layout__area--bottom"]');
+    if (!panel) return null;
+    return Array.from(panel.querySelectorAll('table[class*="messages-"] > tbody > tr, [class*="consoleRow"], [class*="consoleLine"], [class^="log-"], [class*=" log-"]'),
+      row => row.textContent.trim()).filter(Boolean);
+  })()`);
+  if (!Array.isArray(lines)) throw Error('Pine console unavailable.');
+  const entries = lines.map(message => ({
+    timestamp: message.match(/^(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}:\d{2}/)?.[0] ?? null,
+    type: /error|错误/i.test(message) ? 'error' : /warning|警告/i.test(message) ? 'warning' : /compil|编译/i.test(message) ? 'compile' : 'info',
+    message,
+  }));
+  return { success: true, entries, entry_count: entries.length };
 }

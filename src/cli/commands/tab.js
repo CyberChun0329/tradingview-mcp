@@ -17,11 +17,9 @@ register('tab', {
       handler: () => core.closeTab(),
     }],
     ['switch', {
-      description: 'Switch to a tab by index',
-      handler: (opts, positionals) => {
-        if (positionals[0] === undefined) throw new Error('Index required. Usage: tv tab switch 0');
-        return core.switchTab({ index: positionals[0] });
-      },
+      description: 'Switch to a tab by index or stable ID',
+      options: { 'tab-id': { type: 'string', description: 'Target ID from tv tab list' } },
+      handler: (opts, positionals) => core.switchTab({ index: positionals[0], tab_id: opts['tab-id'] }),
     }],
   ]),
 });

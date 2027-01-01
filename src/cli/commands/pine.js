@@ -79,11 +79,11 @@ register('pine', {
       },
     }],
     ['save', {
-      description: 'Save the current Pine Script (Ctrl+S)',
+      description: 'Save changes to an existing named script and verify the version',
       handler: () => core.save(),
     }],
     ['new', {
-      description: 'Create a new blank Pine Script (indicator, strategy, library)',
+      description: 'Open a native Pine template (indicator, strategy, library)',
       handler: (opts, positionals) => {
         const type = positionals[0] || 'indicator';
         return core.newScript({ type });

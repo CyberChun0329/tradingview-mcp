@@ -1,7 +1,7 @@
 /**
  * Core replay mode logic.
  */
-import { evaluate as _evaluate, getReplayApi as _getReplayApi } from '../connection.js';
+import { getClient, evaluateOn, getReplayApi } from '../connection.js';
 
 export const VALID_AUTOPLAY_DELAYS = [100, 143, 200, 300, 1000, 2000, 3000, 5000, 10000];
 
@@ -9,69 +9,67 @@ function wv(path) {
   return `(function(){ var v = ${path}; return (v && typeof v === 'object' && typeof v.value === 'function') ? v.value() : v; })()`;
 }
 
-function _resolve(deps) {
-  return {
-    evaluate: deps?.evaluate || _evaluate,
-    getReplayApi: deps?.getReplayApi || _getReplayApi,
-  };
+async function _resolve(deps) {
+  const client = deps?.evaluate ? null : await getClient();
+  const evaluate = deps?.evaluate || (expr => evaluateOn(client, expr, { awaitPromise: true }));
+  const rp = await (deps?.getReplayApi || getReplayApi)(evaluate);
+  return { evaluate, rp };
 }
 
 export async function start({ date, _deps } = {}) {
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const ts = date ? new Date(date).getTime() : null;
+  if (Number.isNaN(ts)) throw new Error(`Invalid date: "${date}". Use YYYY-MM-DD format.`);
+  const { evaluate, rp } = await _resolve(_deps);
   const available = await evaluate(wv(`${rp}.isReplayAvailable()`));
   if (!available) throw new Error('Replay is not available for the current symbol/timeframe');
 
+  const wasStarted = await evaluate(wv(`${rp}.isReplayStarted()`));
+  const previous = wasStarted ? await evaluate(wv(`${rp}.currentDate()`)) : null;
   await evaluate(`${rp}.showReplayToolbar()`);
-
-  // selectDate() is async — it calls enableReplayMode() then _onPointSelected()
-  // which initializes the server-side replay session. Must be awaited inside the
-  // page context, otherwise the promise is fire-and-forget and replay state says
-  // "started" but stepping doesn't work (issue #26).
-  if (date) {
-    const ts = new Date(date).getTime();
-    if (isNaN(ts)) throw new Error(`Invalid date: "${date}". Use YYYY-MM-DD format.`);
-    await evaluate(`${rp}.selectDate(${ts}).then(function() { return 'ok'; })`);
-  } else {
-    await evaluate(`${rp}.selectFirstAvailableDate()`);
-  }
+  // Await both selection paths on the same chart before checking the series.
+  await evaluate(date ? `${rp}.selectDate(${ts})` : `${rp}.selectFirstAvailableDate()`);
 
   // Poll until replay is fully initialized: isReplayStarted AND currentDate is set.
   // selectDate()'s promise resolves before the data series is ready, so we need
   // to wait for currentDate to become non-null before stepping will work.
-  let started = false;
-  let currentDate = null;
   for (let i = 0; i < 30; i++) {
-    started = await evaluate(wv(`${rp}.isReplayStarted()`));
-    currentDate = await evaluate(wv(`${rp}.currentDate()`));
-    if (started && currentDate !== null) break;
+    const started = await evaluate(wv(`${rp}.isReplayStarted()`));
+    const currentDate = await evaluate(wv(`${rp}.currentDate()`));
+    // A reselection can briefly report the previous clock. Desktop may
+    // report the previous bar's final second at a day boundary.
+    const ms = currentDate < 1e11 ? currentDate * 1000 : currentDate;
+    const sameDay = /^\d{4}-\d{2}-\d{2}$/.test(date) && ms >= ts && ms < ts + 86400000;
+    const matches = ts === null ? currentDate !== previous :
+      Math.abs(ms - ts) <= 1000 || (sameDay && currentDate !== previous);
+    if (started && Number.isFinite(currentDate) && matches) {
+      return { success: true, replay_started: true, date: date || '(first available)', current_date: currentDate };
+    }
     await new Promise(r => setTimeout(r, 250));
   }
 
-  if (!started) {
+  if (!wasStarted) {
     try { await evaluate(`${rp}.stopReplay()`); } catch {}
-    throw new Error('Replay failed to start. The selected date may not have data for this timeframe. Try a more recent date or a higher timeframe (e.g., Daily).');
   }
-
-  return { success: true, replay_started: true, date: date || '(first available)', current_date: currentDate };
+  throw new Error('Replay failed to start. Check the selected date and timeframe.');
 }
 
 export async function step({ _deps } = {}) {
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const { evaluate, rp } = await _resolve(_deps);
   const started = await evaluate(wv(`${rp}.isReplayStarted()`));
   if (!started) throw new Error('Replay is not started. Use replay_start first.');
   const before = await evaluate(wv(`${rp}.currentDate()`));
+  if (!Number.isFinite(before)) throw new Error('Replay date is not ready. Check replay_status before stepping.');
   await evaluate(`${rp}.doStep()`);
   // doStep() is async internally — currentDate takes ~500ms to update.
   // Poll until it changes or timeout after 3s.
-  let currentDate = before;
   for (let i = 0; i < 12; i++) {
     await new Promise(r => setTimeout(r, 250));
-    currentDate = await evaluate(wv(`${rp}.currentDate()`));
-    if (currentDate !== before) break;
+    const currentDate = await evaluate(wv(`${rp}.currentDate()`));
+    if (Number.isFinite(currentDate) && currentDate > before && await evaluate(wv(`${rp}.isReplayStarted()`))) {
+      return { success: true, action: 'step', current_date: currentDate };
+    }
   }
-  return { success: true, action: 'step', current_date: currentDate };
+  throw new Error('Replay did not advance. Check replay_status before retrying.');
 }
 
 export async function autoplay({ speed, _deps } = {}) {
@@ -79,8 +77,7 @@ export async function autoplay({ speed, _deps } = {}) {
   if (speed > 0 && !VALID_AUTOPLAY_DELAYS.includes(speed))
     throw new Error(`Invalid autoplay delay ${speed}ms. Valid values: ${VALID_AUTOPLAY_DELAYS.join(', ')}`);
 
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const { evaluate, rp } = await _resolve(_deps);
   const started = await evaluate(wv(`${rp}.isReplayStarted()`));
   if (!started) throw new Error('Replay is not started. Use replay_start first.');
   if (speed > 0) {
@@ -93,19 +90,23 @@ export async function autoplay({ speed, _deps } = {}) {
 }
 
 export async function stop({ _deps } = {}) {
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const { evaluate, rp } = await _resolve(_deps);
   const started = await evaluate(wv(`${rp}.isReplayStarted()`));
   if (!started) {
     return { success: true, action: 'already_stopped' };
   }
   await evaluate(`${rp}.stopReplay()`);
-  return { success: true, action: 'replay_stopped' };
+  for (let i = 0; i < 12; i++) {
+    if (await evaluate(wv(`${rp}.isReplayStarted()`)) === false) {
+      return { success: true, action: 'replay_stopped' };
+    }
+    await new Promise(r => setTimeout(r, 250));
+  }
+  throw new Error('Replay did not stop. Check replay_status.');
 }
 
 export async function trade({ action, _deps }) {
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const { evaluate, rp } = await _resolve(_deps);
   const started = await evaluate(wv(`${rp}.isReplayStarted()`));
   if (!started) throw new Error('Replay is not started. Use replay_start first.');
 
@@ -120,8 +121,7 @@ export async function trade({ action, _deps }) {
 }
 
 export async function status({ _deps } = {}) {
-  const { evaluate, getReplayApi } = _resolve(_deps);
-  const rp = await getReplayApi();
+  const { evaluate, rp } = await _resolve(_deps);
   const st = await evaluate(`
     (function() {
       var r = ${rp};

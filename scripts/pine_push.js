@@ -7,7 +7,7 @@ import { setSource, compile } from '../src/core/pine.js';
 try {
   const source = readFileSync(new URL('./current.pine', import.meta.url), 'utf8');
   if (!source.trim()) throw new Error('The local draft is empty.');
-  const readback = await setSource({ source });
+  const readback = await setSource({ source, draft_only: true });
   const result = readback.success
     ? await compile({ expected_source_sha256: readback.source_sha256 })
     : readback;

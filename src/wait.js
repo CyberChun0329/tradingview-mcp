@@ -3,71 +3,51 @@ import { evaluate } from './connection.js';
 const DEFAULT_TIMEOUT = 10000;
 const POLL_INTERVAL = 200;
 
-export async function waitForChartReady(expectedSymbol = null, expectedTf = null, timeout = DEFAULT_TIMEOUT) {
+// Use the selected chart's own data. A header or spinner on another pane
+// cannot establish that the requested series has loaded.
+export const CHART_STATE = `(() => {
+  const api = window.TradingViewApi;
+  const chart = api._activeChartWidgetWV.value();
+  const panes = api._chartWidgetCollection?.getAll?.() || [];
+  let symbol = chart.symbol();
+  if (symbol && !symbol.includes(':')) {
+    const exchange = chart.symbolExt?.()?.exchange;
+    if (exchange) symbol = exchange + ':' + symbol;
+  }
+  const series = chart._chartWidget?.model?.()?.mainSeries?.();
+  const last = series?.bars?.()?.lastIndex?.();
+  const resolution = chart.resolution();
+  const paneId = chart._chartWidget?.id?.();
+  const ready = Number.isFinite(last) && series.isLoading?.() === false && series.isCompleted?.() === true &&
+    series.symbolInfo?.()?.full_name === symbol && series.interval?.() === resolution;
+  return { symbol, resolution, pane: panes.indexOf(chart._chartWidget), paneId, panes: panes.length, ready };
+})()`;
+
+export function matchesChart(state, symbol, timeframe) {
+  const normalize = v => String(v).toUpperCase().replace(/^1([DWM])$/, '$1');
+  const actual = state?.symbol?.toUpperCase();
+  const wanted = symbol?.toUpperCase();
+  return Boolean(actual && state.resolution &&
+    (!wanted || actual === wanted || (!wanted.includes(':') && actual.split(':').pop() === wanted)) &&
+    (!timeframe || normalize(state.resolution) === normalize(timeframe)));
+}
+
+export async function waitForChartReady(...args) {
+  return Boolean(await waitForSeries(...args));
+}
+
+export async function waitForSeries(symbol, timeframe, timeout = DEFAULT_TIMEOUT, read = evaluate, paneId) {
   const start = Date.now();
-  let lastBarCount = -1;
-  let stableCount = 0;
-
+  let previous;
   while (Date.now() - start < timeout) {
-    const state = await evaluate(`
-      (function() {
-        // Check for loading spinner
-        var spinner = document.querySelector('[class*="loader"]')
-          || document.querySelector('[class*="loading"]')
-          || document.querySelector('[data-name="loading"]');
-        var isLoading = spinner && spinner.offsetParent !== null;
-
-        // Try to get bar count from data window or chart
-        var barCount = -1;
-        try {
-          var bars = document.querySelectorAll('[class*="bar"]');
-          barCount = bars.length;
-        } catch {}
-
-        // Get current symbol from header
-        var symbolEl = document.querySelector('[data-name="legend-source-title"]')
-          || document.querySelector('[class*="title"] [class*="apply-common-tooltip"]');
-        var currentSymbol = symbolEl ? symbolEl.textContent.trim() : '';
-
-        return { isLoading: !!isLoading, barCount: barCount, currentSymbol: currentSymbol };
-      })()
-    `);
-
-    if (!state) {
-      await new Promise(r => setTimeout(r, POLL_INTERVAL));
-      continue;
-    }
-
-    // Not ready if still loading
-    if (state.isLoading) {
-      stableCount = 0;
-      await new Promise(r => setTimeout(r, POLL_INTERVAL));
-      continue;
-    }
-
-    // Check symbol match if expected
-    if (expectedSymbol && state.currentSymbol && !state.currentSymbol.toUpperCase().includes(expectedSymbol.toUpperCase())) {
-      stableCount = 0;
-      await new Promise(r => setTimeout(r, POLL_INTERVAL));
-      continue;
-    }
-
-    // Check bar count stability
-    if (state.barCount === lastBarCount && state.barCount > 0) {
-      stableCount++;
-    } else {
-      stableCount = 0;
-    }
-    lastBarCount = state.barCount;
-
-    if (stableCount >= 2) {
-      return true;
-    }
-
+    const state = await read(CHART_STATE);
+    if (paneId != null && state?.paneId !== paneId) throw new Error('Active pane changed.');
+    const matched = state?.ready && matchesChart(state, symbol, timeframe);
+    if (matched && previous && state.symbol === previous.symbol &&
+        state.resolution === previous.resolution && state.paneId === previous.paneId) return state;
+    previous = matched ? state : null;
     await new Promise(r => setTimeout(r, POLL_INTERVAL));
   }
-
-  // Timeout — return true anyway, caller should verify
   return false;
 }
 
@@ -77,17 +57,21 @@ export async function waitForChartReady(expectedSymbol = null, expectedTf = null
  * stale frame (issue #144). Waits for any loading spinner to clear, then for
  * the symbol/resolution/canvas signature to hold stable across 3 polls.
  */
-export async function waitForChartRender(timeout = 5000) {
+export async function waitForChartRender(timeout = 5000, read = evaluate, paneId) {
   const start = Date.now();
   let lastSignature = null;
   let stableCount = 0;
 
   while (Date.now() - start < timeout) {
-    const state = await evaluate(`
+    const state = await read(`
       (function() {
-        var canvas = document.querySelector('[data-name="pane-canvas"] canvas')
-          || document.querySelector('[data-name="pane-canvas"]')
-          || document.querySelector('canvas');
+        var widget = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
+        var expected = ${JSON.stringify(paneId ?? null)};
+        if (expected != null && widget.id() !== expected) throw new Error('Active pane changed.');
+        var root = widget?._mainDiv || document;
+        var canvas = root.querySelector('[data-name="pane-canvas"] canvas')
+          || root.querySelector('[data-name="pane-canvas"]')
+          || root.querySelector('canvas');
         var rect = canvas ? canvas.getBoundingClientRect() : null;
         var symbol = '', resolution = '';
         try {

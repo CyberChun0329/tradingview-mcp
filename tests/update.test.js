@@ -116,12 +116,13 @@ describe('update() — update paths', () => {
     assert.equal(state.npmCi, 1);
   });
 
-  it('still reports the code update when npm ci fails, with a warning', async () => {
+  it('reports partial failure when the merge succeeds but npm ci fails', async () => {
     const { deps } = gitDeps({ remoteSha: NEW, behind: 1, lockChanged: true, npmFails: true });
     const r = await update({ _deps: deps });
-    assert.equal(r.success, true);
+    assert.equal(r.success, false);
     assert.equal(r.updated, true);
     assert.equal(r.deps_installed, false);
+    assert.match(r.error, /npm ci failed/);
     assert.match(r.warning, /npm ci failed/);
   });
 });

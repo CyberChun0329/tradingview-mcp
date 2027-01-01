@@ -4,6 +4,21 @@
 
 This log covers releases maintained by [CyberChun0329](https://github.com/CyberChun0329/tradingview-mcp). The original `tradesdontlie/tradingview-mcp` history is preserved through [`c05b8f5`](https://github.com/CyberChun0329/tradingview-mcp/commit/c05b8f5755ed8e64ea242de88ddbf46aa24d56a4). Dates use UTC. Test counts refer to the checks recorded for each release.
 
+## v1.3.0 · Unreleased
+
+- Load Replay on demand in Desktop 4.0. Passive diagnostics distinguish `not_loaded` from `unavailable`. Wait for date selection, reject stalled steps and check that Replay stops.
+- Add optional detailed health checks and stable chart tab IDs. Verify symbol and interval changes, report restoration failures and avoid unintended full-window captures.
+- Report likely Pine array bounds errors with line and column numbers during offline analysis. The 84 tool names and dependency set are unchanged.
+- Use the native Pine editor and verify document changes. Read Desktop 4 console rows, match each Apply to compiler diagnostics and a study change, and protect unsaved edits. The desktop test uses a temporary template and removes only its own drawing.
+- Verify the Replay clock again after date changes. Accept targets inside the latest bar and queue ordinary OHLCV reads until batch restoration finishes. Keep indicator search and creation on the selected chart. Accept the previous EMA name on Desktop 4.
+- Verify shell tab closure, unique layout matches and minimized strategy panels. Read virtualized watchlists from list metadata when available. Reject ambiguous bulk alert deletion and return nonzero CLI status for failed operations.
+
+**Candidate checks.** Lint, 338 offline tests and five online compiler fixtures passed. STDIO reported version 1.3.0 with the same 84 tool names. Compared with 1.2.0, `tab_switch` accepts a stable ID as an alternative to the index and `tv_health_check` accepts `detailed`.
+
+**Desktop 4.0.0 on macOS.** A native Pine sample passed the digest guard and a separate live Apply check. Three Replay steps across two start dates each matched the next four-hour bar. Targeted checks also covered ranges, capture, tabs, a temporary drawing, study inputs and visibility, the report panel, concurrent one-hour and four-hour reads, layout matching and watchlist reads. The original chart view was restored. The checks did not edit saved scripts, change alerts or watchlists, place trades or run the full desktop suite. Desktop autosave was enabled.
+
+**Strategy limitation.** The built-in MACD strategy returned 19 metrics without symbol or interval metadata. Batch mode rejected that report before changing the chart. Standalone metrics remain available with `series_verified: false`.
+
 ## [v1.2.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.2.0) · Pine source and chart verification
 
 2026-12-31 · [Commit `c64e8e7`](https://github.com/CyberChun0329/tradingview-mcp/commit/c64e8e74d8ca9cc73834119cda8e4106b485fb5a) · [Compare with v1.1.0](https://github.com/CyberChun0329/tradingview-mcp/compare/v1.1.0...v1.2.0)

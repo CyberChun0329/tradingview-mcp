@@ -1,7 +1,8 @@
 /**
  * Core chart control logic.
  */
-import { evaluate as _evaluate, evaluateAsync as _evaluateAsync, safeString, requireFinite } from '../connection.js';
+import { evaluate as _evaluate, safeString, requireFinite } from '../connection.js';
+import { chartSession, serializeChart } from './chart-session.js';
 import { waitForChartReady as _waitForChartReady } from '../wait.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
@@ -9,8 +10,6 @@ const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 function _resolve(deps) {
   return {
     evaluate: deps?.evaluate || _evaluate,
-    evaluateAsync: deps?.evaluateAsync || _evaluateAsync,
-    waitForChartReady: deps?.waitForChartReady || _waitForChartReady,
   };
 }
 
@@ -19,13 +18,9 @@ export async function getState({ _deps } = {}) {
   const state = await evaluate(`
     (function() {
       var chart = ${CHART_API};
-      var studies = [];
-      try {
-        var allStudies = chart.getAllStudies();
-        studies = allStudies.map(function(s) {
-          return { id: s.id, name: s.name || s.title || 'unknown' };
-        });
-      } catch(e) {}
+      var studies = chart.getAllStudies().map(function(s) {
+        return { id: s.id, name: s.name || s.title || 'unknown' };
+      });
       return {
         symbol: chart.symbol(),
         resolution: chart.resolution(),
@@ -37,31 +32,28 @@ export async function getState({ _deps } = {}) {
   return { success: true, ...state };
 }
 
+function changeSeries(fields, deps) {
+  const { symbol, timeframe } = fields;
+  const value = symbol ?? timeframe;
+  if (value == null || !String(value).trim()) throw new Error('A non-empty symbol or timeframe is required.');
+  return serializeChart(async () => {
+    const session = await (deps?.chartSession || chartSession)();
+    const before = await session.snapshot();
+    const method = symbol != null ? 'setSymbol' : 'setResolution';
+    await session.guarded(before, `chart.${method}(${safeString(value)}, {})`);
+    const wait = deps?.waitForChartReady || _waitForChartReady;
+    const ready = await wait(symbol == null ? before.symbol : String(symbol), timeframe ?? before.resolution, undefined, session.read, before.paneId);
+    return { success: ready, ...fields, chart_ready: ready,
+      ...(!ready && { code: 'CHART_NOT_READY', error: 'Requested chart state could not be verified.' }) };
+  });
+}
+
 export async function setSymbol({ symbol, _deps }) {
-  const { evaluateAsync, waitForChartReady } = _resolve(_deps);
-  await evaluateAsync(`
-    (function() {
-      var chart = ${CHART_API};
-      return new Promise(function(resolve) {
-        chart.setSymbol(${safeString(symbol)}, {});
-        setTimeout(resolve, 500);
-      });
-    })()
-  `);
-  const ready = await waitForChartReady(symbol);
-  return { success: true, symbol, chart_ready: ready };
+  return changeSeries({ symbol }, _deps);
 }
 
 export async function setTimeframe({ timeframe, _deps }) {
-  const { evaluate, waitForChartReady } = _resolve(_deps);
-  await evaluate(`
-    (function() {
-      var chart = ${CHART_API};
-      chart.setResolution(${safeString(timeframe)}, {});
-    })()
-  `);
-  const ready = await waitForChartReady(null, timeframe);
-  return { success: true, timeframe, chart_ready: ready };
+  return changeSeries({ timeframe }, _deps);
 }
 
 export async function setType({ chart_type, _deps }) {
@@ -78,28 +70,42 @@ export async function setType({ chart_type, _deps }) {
   await evaluate(`
     (function() {
       var chart = ${CHART_API};
-      chart.setChartType(${typeNum});
+      return chart.setChartType(${typeNum});
     })()
-  `);
-  return { success: true, chart_type, type_num: typeNum };
+  `, { awaitPromise: true });
+  let actual;
+  for (let i = 0; i < 10; i++) {
+    actual = await evaluate(`${CHART_API}.chartType()`);
+    if (actual === typeNum) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return { success: actual === typeNum, chart_type, type_num: typeNum, actual_type: actual, ...(actual !== typeNum && { error: 'Chart type change could not be verified.' }) };
 }
 
-export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw, _deps }) {
-  const { evaluate } = _resolve(_deps);
+export async function manageIndicator(args) {
+  return serializeChart(() => manageIndicatorLocked(args));
+}
+
+async function manageIndicatorLocked({ action, indicator, entity_id, inputs: inputsRaw, _deps }) {
+  const session = await (_deps?.chartSession || chartSession)();
+  const pinned = await session.snapshot();
+  const evaluate = expression => session.guarded(pinned, expression);
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
 
   if (action === 'add') {
-    const before = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
-    await evaluate(`
-      (function() {
-        var chart = ${CHART_API};
-        chart.createStudy(${safeString(indicator)}, false, false, []);
-      })()
-    `);
-    await new Promise(r => setTimeout(r, 1500));
-    const after = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+    const before = await evaluate(`chart.getAllStudies().map(function(s) { return s.id; })`);
+    const create = name => evaluate(`chart.createStudy(${safeString(name)}, false, false, {})`);
+    let created;
+    try {
+      created = await create(indicator);
+    } catch (err) {
+      // Desktop 4 renamed the EMA. Retry only a definite name lookup failure.
+      if (!/^moving average exponential$/i.test(indicator) || !/unexpected study id:moving average exponential\b/i.test(err.message)) throw err;
+      created = await create('Exponential moving average');
+    }
+    const after = await evaluate(`chart.getAllStudies().map(function(s) { return s.id; })`);
     const newIds = (after || []).filter(id => !(before || []).includes(id));
-    const entityId = newIds[0] || null;
+    const entityId = newIds.length === 1 && (created === undefined || created === newIds[0]) ? newIds[0] : null;
 
     // createStudy's inputs argument is unreliable across builds (#249): the
     // study is created with defaults regardless. Apply overrides afterward
@@ -107,24 +113,22 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     // report what actually took.
     let appliedInputs;
     if (entityId && inputs && Object.keys(inputs).length) {
-      const result = await evaluate(`
-        (function() {
-          var chart = ${CHART_API};
+      const result = await evaluate(`(function() {
           var study = chart.getStudyById(${safeString(entityId)});
           if (!study || typeof study.getInputValues !== 'function') return { error: 'inputs unsupported for this study' };
-          var current = study.getInputValues();
+          var current = study.getInputValues().map(function(input) { return Object.assign({}, input); });
           var overrides = ${JSON.stringify(inputs)};
           var applied = {}, unknown = [];
           var byId = {};
           for (var i = 0; i < current.length; i++) byId[current[i].id] = true;
           for (var k in overrides) {
-            if (byId[k]) { for (var j = 0; j < current.length; j++) { if (current[j].id === k) current[j].value = overrides[k]; } applied[k] = overrides[k]; }
+            if (Object.hasOwn(byId, k)) { for (var j = 0; j < current.length; j++) { if (current[j].id === k) current[j].value = overrides[k]; } applied[k] = overrides[k]; }
             else unknown.push(k);
           }
           study.setInputValues(current);
           var after = study.getInputValues();
           var confirmed = {};
-          for (var m = 0; m < after.length; m++) { if (applied.hasOwnProperty(after[m].id)) confirmed[after[m].id] = after[m].value; }
+          for (var m = 0; m < after.length; m++) { if (Object.hasOwn(applied, after[m].id)) confirmed[after[m].id] = after[m].value; }
           return { confirmed: confirmed, unknown: unknown };
         })()
       `);
@@ -132,8 +136,12 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
       else appliedInputs = { applied: result?.confirmed || {}, ...(result?.unknown?.length && { unknown_inputs: result.unknown }) };
     }
 
+    const verified = Object.keys(inputs || {}).every(k =>
+      Object.hasOwn(appliedInputs?.applied || {}, k) && JSON.stringify(appliedInputs.applied[k]) === JSON.stringify(inputs[k]));
     return {
-      success: newIds.length > 0,
+      success: !!entityId && verified,
+      ...(!entityId && { error: 'Could not identify a unique new study.' }),
+      ...(entityId && !verified && { error: 'Study added, but some requested inputs were not confirmed.' }),
       action: 'add',
       indicator,
       entity_id: entityId,
@@ -142,13 +150,15 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     };
   } else if (action === 'remove') {
     if (!entity_id) throw new Error('entity_id required for remove action. Use chart_get_state to find study IDs.');
-    await evaluate(`
-      (function() {
-        var chart = ${CHART_API};
-        chart.removeEntity(${safeString(entity_id)});
-      })()
-    `);
-    return { success: true, action: 'remove', entity_id };
+    const found = await evaluate(`chart.getAllStudies().some(function(s) { return s.id === ${safeString(entity_id)}; })`);
+    if (!found) return { success: false, action: 'remove', entity_id, error: 'Study not found.' };
+    await evaluate(`chart.removeEntity(${safeString(entity_id)})`);
+    let exists = true;
+    for (let i = 0; i < 10 && exists; i++) {
+      exists = await evaluate(`chart.getAllStudies().some(function(s) { return s.id === ${safeString(entity_id)}; })`);
+      if (exists) await new Promise(r => setTimeout(r, 100));
+    }
+    return { success: exists === false, action: 'remove', entity_id, ...(exists !== false && { error: 'Study removal could not be verified.' }) };
   } else {
     throw new Error('action must be "add" or "remove"');
   }
@@ -165,10 +175,26 @@ export async function getVisibleRange({ _deps } = {}) {
   return { success: true, visible_range: result.visible_range, bars_range: result.bars_range };
 }
 
+function secondsPerBar(resolution, start) {
+  const res = String(resolution);
+  const match = res.match(/^(\d+)?([SDWM])$/);
+  if (match) {
+    const n = Number(match[1] || 1);
+    if (match[2] === 'M' && Number.isFinite(start)) {
+      const date = new Date(start * 1000);
+      return date.setUTCMonth(date.getUTCMonth() + n) / 1000 - start;
+    }
+    return n * ({ S: 1, D: 86400, W: 604800, M: 2592000 })[match[2]];
+  }
+  if (/^\d+$/.test(res) && Number(res) > 0) return Number(res) * 60;
+  return 0;
+}
+
 export async function setVisibleRange({ from, to, _deps }) {
   const { evaluate } = _resolve(_deps);
   const f = requireFinite(from, 'from');
   const t = requireFinite(to, 'to');
+  if (f >= t) throw new Error('from must be earlier than to.');
 
   // Ensure enough history is loaded to cover `from`. The chart lazy-loads bars
   // (~300 initially), so without this a multi-year range clamps to whatever is
@@ -186,32 +212,39 @@ export async function setVisibleRange({ from, to, _deps }) {
     await new Promise(r => setTimeout(r, 1800));
   }
 
-  await evaluate(`
+  const now = Math.floor(Date.now() / 1000);
+  const selected = await evaluate(`
     (function() {
-      var chart = ${CHART_API};
-      var m = chart._chartWidget.model();
-      var ts = m.timeScale();
-      var bars = m.mainSeries().bars();
-      var startIdx = bars.firstIndex();
-      var endIdx = bars.lastIndex();
-      var fromIdx = startIdx, toIdx = endIdx;
-      for (var i = startIdx; i <= endIdx; i++) {
-        var v = bars.valueAt(i);
-        if (v && v[0] >= ${f} && fromIdx === startIdx) fromIdx = i;
-        if (v && v[0] <= ${t}) toIdx = i;
+      var chart = ${CHART_API}, m = chart._chartWidget.model();
+      var bars = m.mainSeries().bars(), first = bars.firstIndex(), last = bars.lastIndex();
+      var fromIdx = null, toIdx = null, fromTime = null, toTime = null;
+      var firstBar = bars.valueAt(first), lastBar = bars.valueAt(last);
+      var duration = (${secondsPerBar})(chart.resolution(), lastBar?.[0]);
+      if (!firstBar || !lastBar || ${f} < firstBar[0] ||
+          (${t} > lastBar[0] && (${t} >= lastBar[0] + duration || ${t} > ${now}))) {
+        return { error: 'Requested range extends outside loaded history.' };
       }
-      ts.zoomToBarsRange(fromIdx, toIdx);
+      for (var i = first; i <= last; i++) {
+        var v = bars.valueAt(i);
+        if (v && v[0] <= ${t} && (v[0] >= ${f} || i === last)) {
+          if (fromIdx === null) { fromIdx = i; fromTime = v[0]; }
+          toIdx = i; toTime = v[0];
+        }
+      }
+      if (fromIdx === null) return { error: 'No loaded bars in requested range.' };
+      m.timeScale().zoomToBarsRange(fromIdx, toIdx);
+      return { from: fromTime, to: toTime };
     })()
   `);
-  await new Promise(r => setTimeout(r, 500));
-  const actual = await evaluate(`
-    (function() {
-      var chart = ${CHART_API};
-      try { var r = chart.getVisibleRange(); return { from: r.from || 0, to: r.to || 0 }; }
-      catch(e) { return { from: 0, to: 0, error: e.message }; }
-    })()
-  `);
-  return { success: true, requested: { from, to }, actual: actual || { from: 0, to: 0 } };
+  if (!selected || selected.error) return { success: false, requested: { from, to }, error: selected?.error || 'Could not select bars.' };
+  let actual;
+  for (let i = 0; i < 10; i++) {
+    actual = await evaluate(`${CHART_API}.getVisibleRange()`);
+    if (actual && Number.isFinite(actual.from) && Number.isFinite(actual.to) && actual.from <= selected.from && actual.to >= selected.to) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  const verified = !!actual && Number.isFinite(actual.from) && Number.isFinite(actual.to) && actual.from <= selected.from && actual.to >= selected.to;
+  return { success: verified, requested: { from, to }, actual, ...(!verified && { error: 'Visible range change could not be verified.' }) };
 }
 
 export async function scrollToDate({ date, _deps } = {}) {
@@ -222,36 +255,21 @@ export async function scrollToDate({ date, _deps } = {}) {
   if (isNaN(timestamp)) throw new Error(`Could not parse date: ${date}. Use ISO format (2024-01-15) or unix timestamp.`);
 
   const resolution = await evaluate(`${CHART_API}.resolution()`);
-  let secsPerBar = 60;
-  const res = String(resolution);
-  if (res === 'D' || res === '1D') secsPerBar = 86400;
-  else if (res === 'W' || res === '1W') secsPerBar = 604800;
-  else if (res === 'M' || res === '1M') secsPerBar = 2592000;
-  else { const mins = parseInt(res, 10); if (!isNaN(mins)) secsPerBar = mins * 60; }
-
+  const secsPerBar = secondsPerBar(resolution);
+  if (!secsPerBar) return { success: false, date, error: 'Unsupported chart resolution.' };
   const halfWindow = 25 * secsPerBar;
   const from = timestamp - halfWindow;
-  const to = timestamp + halfWindow;
+  const latest = await evaluate(`(function() {
+    const bars = ${CHART_API}._chartWidget.model().mainSeries().bars();
+    return bars.valueAt(bars.lastIndex())?.[0];
+  })()`);
+  if (Number.isFinite(latest) && (timestamp >= latest + secondsPerBar(resolution, latest) || timestamp > Math.floor(Date.now() / 1000))) return { success: false, date, error: 'Date is after the latest loaded bar.' };
+  const to = Number.isFinite(latest) ? Math.min(Math.max(latest, timestamp), timestamp + halfWindow) : timestamp + halfWindow;
 
-  await evaluate(`
-    (function() {
-      var chart = ${CHART_API};
-      var m = chart._chartWidget.model();
-      var ts = m.timeScale();
-      var bars = m.mainSeries().bars();
-      var startIdx = bars.firstIndex();
-      var endIdx = bars.lastIndex();
-      var fromIdx = startIdx, toIdx = endIdx;
-      for (var i = startIdx; i <= endIdx; i++) {
-        var v = bars.valueAt(i);
-        if (v && v[0] >= ${from} && fromIdx === startIdx) fromIdx = i;
-        if (v && v[0] <= ${to}) toIdx = i;
-      }
-      ts.zoomToBarsRange(fromIdx, toIdx);
-    })()
-  `);
-  await new Promise(r => setTimeout(r, 500));
-  return { success: true, date, centered_on: timestamp, resolution, window: { from, to } };
+  const result = await setVisibleRange({ from, to, _deps });
+  const visible = result.success && result.actual.from <= timestamp && (result.actual.to >= timestamp || (Number.isFinite(latest) && timestamp >= latest && result.actual.to >= latest));
+  return { success: !!visible, date, centered_on: timestamp, resolution, window: { from, to }, actual: result.actual,
+    ...(!visible && { error: result.error || 'Date is not visible in the resulting range.' }) };
 }
 
 export async function symbolInfo({ _deps } = {}) {
@@ -267,6 +285,7 @@ export async function symbolInfo({ _deps } = {}) {
       };
     })()
   `);
+  if (!result?.symbol || !result.resolution || !(result.full_name || result.exchange)) throw Error('Symbol metadata unavailable.');
   return { success: true, ...result };
 }
 

@@ -32,7 +32,7 @@ export function registerPineTools(server) {
   server.tool('pine_get_errors', 'Read current Monaco errors and warnings separately. Empty markers do not establish compilation success.', {},
     () => checkedResult(() => core.getErrors()));
 
-  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S)', {}, async () => {
+  server.tool('pine_save', 'Save changes to a named Pine script and verify its ID and version. Drafts require manual naming.', {}, async () => {
     try { return jsonResult(await core.save()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
@@ -45,14 +45,14 @@ export function registerPineTools(server) {
   server.tool('pine_smart_compile', 'Apply once and verify source, diagnostics and study identity without requesting Save. Same operation as pine_compile. Do not call both.', compileOptions,
     options => checkedResult(() => core.smartCompile(options)));
 
-  server.tool('pine_new', 'Create a new blank Pine Script', {
+  server.tool('pine_new', 'Open a native Pine template. Refuse to replace unsaved edits.', {
     type: z.enum(['indicator', 'strategy', 'library']).describe('Type of script to create'),
   }, async ({ type }) => {
     try { return jsonResult(await core.newScript({ type })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_open', 'Open a saved Pine Script by name', {
+  server.tool('pine_open', 'Open a uniquely matched saved Pine script and verify its ID. Refuse to replace unsaved edits.', {
     name: z.string().describe('Name of the saved script to open (case-insensitive match)'),
   }, async ({ name }) => {
     try { return jsonResult(await core.openScript({ name })); }
@@ -64,7 +64,7 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_analyze', 'Run static analysis on Pine Script code WITHOUT compiling — catches array out-of-bounds, unguarded array.first()/last(), bad loop bounds, and implicit bool casts. Works offline, no TradingView connection needed.', {
+  server.tool('pine_analyze', 'Run limited offline Pine Script heuristics without compiling: some literal array bounds, empty first/last calls, strategy declaration and old-version checks. Dynamic values, control flow, mutations and multiline calls are not fully analyzed.', {
     source: z.string().describe('Pine Script source code to analyze'),
   }, async ({ source }) => {
     try { return jsonResult(core.analyze({ source })); }

@@ -55,12 +55,12 @@ Pine Script development:
 
 Screenshots: capture_screenshot → regions: "full", "chart", "strategy_tester"
 Replay: replay_start → replay_step → replay_trade → replay_status → replay_stop
-Batch: batch_run → run action across multiple symbols/timeframes
+Batch: batch_run → run actions across symbols/timeframes. Inspect failures and restore status for batch_run and temporary quote_get.
 Drawing: draw_shape → horizontal_line, trend_line, rectangle, text
 Alerts: alert_create, alert_list, alert_delete
-Launch: tv_health_check first. tv_launch reuses a ready Mac session. Never close an existing session without permission.
+Launch: tv_health_check first. Use detailed=true for a read-only compatibility report. tv_launch reuses a ready Mac session. Never close an existing session without permission.
 Panes: pane_list, pane_set_layout (s, 2h, 2v, 4, 6, 8), pane_focus, pane_set_symbol
-Tabs: tab_list, tab_new, tab_close, tab_switch
+Tabs: tab_list, tab_new, tab_close, tab_switch. Prefer tab_id from tab_list. Reselect if a tab disappears.
 
 CONTEXT MANAGEMENT:
 - ALWAYS use summary=true on data_get_ohlcv

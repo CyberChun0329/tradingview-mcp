@@ -1,27 +1,15 @@
 /**
- * Comprehensive E2E tests for all 70 TradingView MCP tools.
- * Requires TradingView Desktop running with --remote-debugging-port=9222
- *
- * Run: npm run test:e2e (changes the live desktop session)
- *
- * Coverage: 70+ tests across 12 tool modules
- * - Health & Connection (4 tools)
- * - Chart Control (8 tools)
- * - Data Access (12 tools)
- * - Pine Script (12 tools)
- * - Drawing (5 tools)
- * - UI Automation (12 tools)
- * - Replay Mode (6 tools)
- * - Alerts (3 tools)
- * - Watchlist (2 tools)
- * - Indicators (2 tools)
- * - Batch (1 tool)
- * - Capture (1 tool)
+ * Live Desktop checks. Run npm run test:e2e only in a disposable session
+ * with one chart on the configured CDP port. Tests change the chart and UI.
  */
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import CDP from 'chrome-remote-interface';
+import { connect, disconnect, getReplayApi, isChartTarget, listTargets } from '../src/connection.js';
+import * as pine from '../src/core/pine.js';
+import * as drawing from '../src/core/drawing.js';
+import { openPanel } from '../src/core/ui.js';
+import * as replayCore from '../src/core/replay.js';
 
 let client;
 let Runtime;
@@ -67,30 +55,15 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe('TradingView MCP — Full E2E (70 tools)', () => {
-
+describe('TradingView MCP — Desktop E2E', () => {
   before(async () => {
-    try {
-      const targets = await CDP.List({ host: 'localhost', port: 9222 });
-      const chartTarget = targets.find(t => t.url && t.url.includes('tradingview.com/chart'));
-      if (!chartTarget) throw new Error('No TradingView chart target found');
-
-      client = await CDP({ host: 'localhost', port: 9222, target: chartTarget.id });
-      await client.Runtime.enable();
-      await client.Page.enable();
-      await client.DOM.enable();
-      Runtime = client.Runtime;
-      Input = client.Input;
-      Page = client.Page;
-    } catch (err) {
-      console.error('Cannot connect to TradingView. Make sure it is running with --remote-debugging-port=9222');
-      process.exit(1);
-    }
+    const charts = (await listTargets()).filter(isChartTarget);
+    assert.equal(charts.length, 1, 'Use a disposable session with exactly one chart');
+    client = await connect(charts[0].id);
+    ({ Runtime, Input, Page } = client);
   });
 
-  after(async () => {
-    if (client) try { await client.close(); } catch {}
-  });
+  after(async () => { await disconnect(); });
 
   // ─── 1. HEALTH & CONNECTION (4 tools) ─────────────────────────────────
 
@@ -123,7 +96,7 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     it('tv_discover — report available API paths', async () => {
       const chartApi = await apiExists(CHART_API);
       const bwb = await apiExists(BOTTOM_BAR);
-      const replay = await apiExists(REPLAY_API);
+      const replay = await apiExists(REPLAY_API) || await evaluate('typeof window.TradingViewApi?.replayApi === "function"');
       assert.ok(chartApi, 'Chart API available');
       assert.ok(bwb, 'bottomWidgetBar available');
       assert.ok(replay, 'replayApi available');
@@ -146,7 +119,7 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     });
 
     it('tv_launch — auto-detect binary (verify path resolution only)', async () => {
-      // tv_launch is destructive (kills TradingView), so we only test path detection
+      // Leave the live session running and check path detection only.
       const { existsSync } = await import('fs');
       const paths = [
         '/Applications/TradingView.app/Contents/MacOS/TradingView',
@@ -660,362 +633,66 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     });
   });
 
-  // ─── 4. PINE SCRIPT (12 tools) ────────────────────────────────────────
-
   describe('Pine Script', () => {
-    let editorWasOpen = false;
-
-    before(async () => {
-      // Check if editor is already open
-      editorWasOpen = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
-    });
-
-    after(async () => {
-      // Restore editor state
-      if (!editorWasOpen) {
-        await evaluate(`try { ${CLOSE_BOTTOM('pine-editor')} } catch(e) {}`);
-        await sleep(300);
+    it('checks a native Pine draft and rejects a mismatched Apply without saving', async () => {
+      const idle = await evaluate(`(() => {
+        const api = window.TradingViewApi._pineEditorApi;
+        const docs = api?.openedScripts?.()?.scripts?.()?.value?.();
+        return !document.querySelector('.monaco-editor.pine-editor-monaco') &&
+          !api?.getDialogFacade?.() && !api?.getBottomFacade?.() &&
+          (!docs || (!docs.size && !Object.keys(docs).length));
+      })()`);
+      assert.ok(idle, 'Use a session without an open or hidden Pine document');
+      const fresh = await pine.newScript({ type: 'indicator' });
+      assert.equal(fresh.action, 'new_script_created');
+      try {
+        const { source } = await pine.getSource();
+        assert.match(source, /^\s*indicator\s*\(/m);
+        assert.equal((await pine.getErrors()).error_count, 0);
+        const result = await pine.compile({ expected_source_sha256: '0'.repeat(64) });
+        assert.equal(result.code, 'PINE_SOURCE_MISMATCH');
+        assert.equal(result.button_clicked, null);
+        assert.ok(Array.isArray((await pine.getConsole()).entries));
+      } finally {
+        await openPanel({ panel: 'pine-editor', action: 'close' });
       }
-    });
-
-    async function ensureEditor() {
-      const already = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
-      if (already) return true;
-      await evaluate(`
-        (function() {
-          var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
-          if (bwb && typeof bwb.activateScriptEditorTab === 'function') bwb.activateScriptEditorTab();
-          else if (bwb && typeof bwb.showWidget === 'function') bwb.showWidget('pine-editor');
-        })()
-      `);
-      for (let i = 0; i < 50; i++) {
-        await sleep(200);
-        const ready = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
-        if (ready) return true;
-      }
-      return false;
-    }
-
-    const FIND_MONACO = `
-      (function findMonacoEditor() {
-        var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-        if (!container) return null;
-        var el = container;
-        var fiberKey;
-        for (var i = 0; i < 20; i++) {
-          if (!el) break;
-          fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
-          if (fiberKey) break;
-          el = el.parentElement;
-        }
-        if (!fiberKey) return null;
-        var current = el[fiberKey];
-        for (var d = 0; d < 15; d++) {
-          if (!current) break;
-          if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-            var env = current.memoizedProps.value.monacoEnv;
-            if (env.editor && typeof env.editor.getEditors === 'function') {
-              var editors = env.editor.getEditors();
-              if (editors.length > 0) return { editor: editors[0], env: env };
-            }
-          }
-          current = current.return;
-        }
-        return null;
-      })()
-    `;
-
-    it('pine_get_source — read editor code', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return; // Skip if editor can't be opened
-      const source = await evaluate(`
-        (function() {
-          var m = ${FIND_MONACO};
-          if (!m) return null;
-          return m.editor.getValue();
-        })()
-      `);
-      // Source might be null if Monaco fiber path changed
-      if (source !== null) {
-        assert.ok(typeof source === 'string', 'Source is string');
-      }
-    });
-
-    it('pine_set_source — inject code', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      const testCode = '//@version=6\nindicator("E2E Test", overlay=true)\nplot(close)';
-      const set = await evaluate(`
-        (function() {
-          var m = ${FIND_MONACO};
-          if (!m) return false;
-          m.editor.setValue(${JSON.stringify(testCode)});
-          return true;
-        })()
-      `);
-      if (set) {
-        const readBack = await evaluate(`
-          (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
-        `);
-        assert.ok(readBack && readBack.includes('E2E Test'), 'Source was set');
-      }
-    });
-
-    it('pine_compile — add to chart button', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      // Just verify we can find compile buttons
-      const buttons = await evaluate(`
-        (function() {
-          var btns = document.querySelectorAll('button');
-          var found = [];
-          for (var i = 0; i < btns.length; i++) {
-            var text = btns[i].textContent.trim();
-            if (/add to chart|update on chart|save and add/i.test(text)) {
-              found.push(text);
-            }
-          }
-          return found;
-        })()
-      `);
-      assert.ok(Array.isArray(buttons), 'Button scan works');
-    });
-
-    it('pine_smart_compile — detect button + check errors', async () => {
-      // Same as pine_compile but also checks Monaco markers
-      const ready = await ensureEditor();
-      if (!ready) return;
-      const markers = await evaluate(`
-        (function() {
-          var m = ${FIND_MONACO};
-          if (!m) return [];
-          var model = m.editor.getModel();
-          if (!model) return [];
-          return m.env.editor.getModelMarkers({ resource: model.uri }).length;
-        })()
-      `);
-      assert.ok(typeof markers === 'number', 'Marker count returned');
-    });
-
-    it('pine_get_errors — Monaco markers', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      const errors = await evaluate(`
-        (function() {
-          var m = ${FIND_MONACO};
-          if (!m) return [];
-          var model = m.editor.getModel();
-          if (!model) return [];
-          return m.env.editor.getModelMarkers({ resource: model.uri }).map(function(mk) {
-            return { line: mk.startLineNumber, message: mk.message, severity: mk.severity };
-          });
-        })()
-      `);
-      assert.ok(Array.isArray(errors), 'Errors array returned');
-    });
-
-    it('pine_get_console — log output', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      const entries = await evaluate(`
-        (function() {
-          var rows = document.querySelectorAll('[class*="consoleRow"], [class*="log-"], [class*="consoleLine"]');
-          return rows.length;
-        })()
-      `);
-      assert.ok(typeof entries === 'number', 'Console row count returned');
-    });
-
-    it('pine_save — Ctrl+S dispatch', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      // Just verify key dispatch doesn't throw
-      await Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
-      await Input.dispatchKeyEvent({ type: 'keyUp', key: 's', code: 'KeyS' });
-      await sleep(300);
-    });
-
-    it('pine_new — find "New" menu items', async () => {
-      const ready = await ensureEditor();
-      if (!ready) return;
-      // We just test that the Pine toolbar buttons are findable
-      const hasPineToolbar = await evaluate(`
-        !!(document.querySelector('[class*="pine-editor"] [class*="toolbar"]')
-          || document.querySelector('[class*="editorToolbar"]')
-          || document.querySelector('[class*="layout__area--bottom"] [class*="toolbar"]'))
-      `);
-      assert.ok(typeof hasPineToolbar === 'boolean', 'Pine toolbar detection works');
-    });
-
-    it('pine_open — script dropdown access', async () => {
-      // Same as pine_new — tests toolbar button access
-      const ready = await ensureEditor();
-      if (!ready) return;
-      const bottomArea = await evaluate(`!!document.querySelector('[class*="layout__area--bottom"]')`);
-      assert.ok(bottomArea, 'Bottom area exists for script dropdown');
-    });
-
-    it('pine_list_scripts — scrape dropdown items', async () => {
-      // Tests the same path as pine_open — dropdown scraping
-      const ready = await ensureEditor();
-      if (!ready) return;
-      // Just verify we can find the bottom area buttons
-      const btnCount = await evaluate(`
-        (function() {
-          var area = document.querySelector('[class*="layout__area--bottom"]');
-          return area ? area.querySelectorAll('button').length : 0;
-        })()
-      `);
-      assert.ok(btnCount >= 0, 'Button count retrieved');
     });
 
     it('pine_analyze — offline static analysis', async () => {
-      // This runs offline, no TradingView needed
-      // Test imported from pine_analyze.test.js pattern
       const source = `//@version=6
 indicator("Test")
 a = array.from(1, 2, 3)
+last = array.get(a, -1)
 val = array.get(a, 5)`;
-
-      // Inline the analysis logic (same as the tool)
-      const lines = source.split('\n');
-      const arrays = new Map();
-      const diagnostics = [];
-
-      for (let i = 0; i < lines.length; i++) {
-        const fromMatch = lines[i].match(/(\w+)\s*=\s*array\.from\(([^)]*)\)/);
-        if (fromMatch) {
-          const name = fromMatch[1].trim();
-          const args = fromMatch[2].trim();
-          arrays.set(name, { name, size: args === '' ? 0 : args.split(',').length, line: i + 1 });
-        }
-      }
-      for (let i = 0; i < lines.length; i++) {
-        const pattern = /array\.(get|set)\(\s*(\w+)\s*,\s*(-?\d+)/g;
-        let match;
-        while ((match = pattern.exec(lines[i])) !== null) {
-          const info = arrays.get(match[2]);
-          if (info && info.size !== null) {
-            const idx = parseInt(match[3], 10);
-            if (idx < 0 || idx >= info.size) {
-              diagnostics.push({ line: i + 1, message: `OOB index ${idx}`, severity: 'error' });
-            }
-          }
-        }
-      }
+      const { diagnostics } = pine.analyze({ source });
       assert.equal(diagnostics.length, 1, 'Detected 1 OOB error');
       assert.ok(diagnostics[0].message.includes('5'), 'Found index 5');
     });
 
-    it('pine_check — server-side compile via TradingView API', async () => {
-      const source = `//@version=6\nindicator("API Test", overlay=true)\nplot(close)`;
-      const formData = new URLSearchParams();
-      formData.append('source', source);
-
-      const response = await fetch(
-        'https://pine-facade.tradingview.com/pine-facade/translate_light?user_name=Guest&pine_id=00000000-0000-0000-0000-000000000000',
-        {
-          method: 'POST',
-          headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', 'Referer': 'https://www.tradingview.com/' },
-          body: formData,
-        }
-      );
-      assert.ok(response.ok, `API returned ${response.status}`);
-      const result = await response.json();
-      assert.ok(result.result || result.error === undefined, 'Compiles successfully');
+    it('pine_check — compile a temporary sample', async () => {
+      const result = await pine.check({ source: '//@version=6\nindicator("API Test", overlay=true)\nplot(close)' });
+      assert.equal(result.compiled, true);
     });
   });
 
-  // ─── 5. DRAWING (5 tools) ─────────────────────────────────────────────
-
   describe('Drawing', () => {
-
-    after(async () => {
-      // Clean up all drawings
-      try { await evaluate(`${CHART_API}.removeAllShapes()`); } catch {}
-    });
-
-    it('draw_shape — create horizontal line', async () => {
-      const quote = await evaluate(`
-        (function() {
-          var bars = ${BARS_PATH};
-          var last = bars.valueAt(bars.lastIndex());
-          return last ? { time: last[0], price: last[4] } : null;
-        })()
-      `);
-      if (!quote) return;
-
-      const result = await evaluate(`
-        (function() {
-          var api = ${CHART_API};
-          var id = api.createShape(
-            { time: ${quote.time}, price: ${quote.price} },
-            { shape: 'horizontal_line', overrides: {} }
-          );
-          return { entity_id: id };
-        })()
-      `);
-      assert.ok(result, 'Shape created');
-      assert.ok(result.entity_id, 'Has entity_id');
-    });
-
-    it('draw_list — list drawings', async () => {
-      const shapes = await evaluate(`
-        (function() {
-          var all = ${CHART_API}.getAllShapes();
-          return all.map(function(s) { return { id: s.id, name: s.name }; });
-        })()
-      `);
-      assert.ok(Array.isArray(shapes), 'Shapes is array');
-      assert.ok(shapes.length > 0, 'Has at least one shape');
-    });
-
-    it('draw_get_properties — read shape details', async () => {
-      const shapes = await evaluate(`${CHART_API}.getAllShapes()`);
-      if (!shapes || shapes.length === 0) return;
-
-      const result = await evaluate(`
-        (function() {
-          var api = ${CHART_API};
-          var shape = api.getShapeById('${shapes[0].id}');
-          if (!shape) return { error: 'not found' };
-          var props = {};
-          try { props.points = shape.getPoints(); } catch(e) {}
-          try { props.visible = shape.isVisible(); } catch(e) {}
-          return props;
-        })()
-      `);
-      assert.ok(result, 'Properties returned');
-      assert.ok(!result.error, 'No error');
-    });
-
-    it('draw_remove_one — remove single drawing', async () => {
-      const shapes = await evaluate(`${CHART_API}.getAllShapes()`);
-      if (!shapes || shapes.length === 0) return;
-
-      const id = shapes[0].id;
-      await evaluate(`${CHART_API}.removeEntity('${id}')`);
-      const after = await evaluate(`${CHART_API}.getAllShapes()`);
-      const stillExists = after.some(s => s.id === id);
-      assert.ok(!stillExists, 'Shape removed');
-    });
-
-    it('draw_clear — remove all drawings', async () => {
-      // Add a shape first
-      const quote = await evaluate(`
-        (function() {
-          var bars = ${BARS_PATH};
-          var last = bars.valueAt(bars.lastIndex());
-          return last ? { time: last[0], price: last[4] } : null;
-        })()
-      `);
-      if (quote) {
-        await evaluate(`${CHART_API}.createShape({ time: ${quote.time}, price: ${quote.price} }, { shape: 'horizontal_line' })`);
+    it('reads and removes only its temporary horizontal line', async () => {
+      const point = await evaluate(`(() => {
+        const bars = ${BARS_PATH}, last = bars.valueAt(bars.lastIndex());
+        return last && { time: last[0], price: last[4] };
+      })()`);
+      assert.ok(point, 'Chart must have loaded bars');
+      const before = (await drawing.listDrawings()).shapes.map(s => s.id);
+      const shape = await drawing.drawShape({ shape: 'horizontal_line', point });
+      assert.ok(shape.success && shape.entity_id && !before.includes(shape.entity_id));
+      const entity_id = shape.entity_id;
+      try {
+        assert.ok((await drawing.listDrawings()).shapes.some(s => s.id === entity_id));
+        assert.equal((await drawing.getProperties({ entity_id })).entity_id, entity_id);
+      } finally {
+        assert.equal((await drawing.removeOne({ entity_id })).removed, true);
       }
-
-      await evaluate(`${CHART_API}.removeAllShapes()`);
-      const after = await evaluate(`${CHART_API}.getAllShapes()`);
-      assert.equal(after.length, 0, 'All shapes cleared');
+      assert.deepEqual((await drawing.listDrawings()).shapes.map(s => s.id), before);
     });
   });
 
@@ -1033,22 +710,6 @@ val = array.get(a, 5)`;
         })()
       `);
       assert.ok(typeof result.found === 'boolean', 'Element detection works');
-    });
-
-    it('ui_open_panel — open/close pine-editor', async () => {
-      const bwb = await apiExists(BOTTOM_BAR);
-      assert.ok(bwb, 'bottomWidgetBar exists');
-
-      // Open
-      await evaluate(`${BOTTOM_BAR}.showWidget('pine-editor')`);
-      await sleep(500);
-      const isOpen = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
-
-      // Close
-      await evaluate(CLOSE_BOTTOM('pine-editor'));
-      await sleep(300);
-
-      assert.ok(typeof isOpen === 'boolean', 'Panel toggle works');
     });
 
     it('ui_fullscreen — find fullscreen button', async () => {
@@ -1157,45 +818,32 @@ val = array.get(a, 5)`;
 
   describe('Replay Mode', () => {
 
+    const _deps = { evaluate };
+    let opened = false;
+
+    before(async () => {
+      await getReplayApi(evaluate);
+      assert.equal(await evaluate(wv(`${REPLAY_API}.isReplayStarted()`)), false, 'Stop existing replay before testing');
+    });
+
     after(async () => {
-      // Ensure replay is stopped
-      try {
-        const rp = REPLAY_API;
-        const started = await evaluate(wv(`${rp}.isReplayStarted()`));
-        if (started) {
-          await evaluate(`${rp}.stopReplay()`);
-          await evaluate(`${rp}.goToRealtime()`);
-          await evaluate(`${rp}.hideReplayToolbar()`);
-          await sleep(500);
-        }
-      } catch {}
+      if (opened) await replayCore.stop({ _deps });
     });
 
-    it('replay_start — enter replay mode', async () => {
-      const available = await evaluate(wv(`${REPLAY_API}.isReplayAvailable()`));
-      if (!available) return; // Skip if replay not available for current symbol
-
-      await evaluate(`${REPLAY_API}.showReplayToolbar()`);
-      await sleep(500);
-      await evaluate(`${REPLAY_API}.selectFirstAvailableDate()`);
-      await sleep(500);
-
-      const started = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      assert.ok(started, 'Replay started');
+    it('replay_start — enter replay mode', async t => {
+      if (!await evaluate(wv(`${REPLAY_API}.isReplayAvailable()`))) return t.skip('Replay unavailable');
+      opened = true;
+      assert.ok((await replayCore.start({ _deps })).replay_started);
     });
 
-    it('replay_step — advance one bar', async () => {
-      const started = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      if (!started) return; // Skip if replay didn't start
-
-      await evaluate(`${REPLAY_API}.doStep()`);
-      const date = await evaluate(wv(`${REPLAY_API}.currentDate()`));
-      assert.ok(date !== null && date !== undefined, 'Current date returned');
+    it('replay_step — advance one bar', async t => {
+      if (!opened) return t.skip('Replay unavailable');
+      const before = await evaluate(wv(`${REPLAY_API}.currentDate()`));
+      assert.ok((await replayCore.step({ _deps })).current_date > before);
     });
 
     it('replay_autoplay — toggle autoplay', async () => {
-      const started = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      if (!started) return;
+      if (!opened || !await evaluate(wv(`${REPLAY_API}.isReplayStarted()`))) return;
 
       await evaluate(`${REPLAY_API}.toggleAutoplay()`);
       await sleep(200);
@@ -1210,8 +858,7 @@ val = array.get(a, 5)`;
     });
 
     it('replay_trade — buy action', async () => {
-      const started = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      if (!started) return;
+      if (!opened || !await evaluate(wv(`${REPLAY_API}.isReplayStarted()`))) return;
 
       await evaluate(`${REPLAY_API}.buy()`);
       const position = await evaluate(wv(`${REPLAY_API}.position()`));
@@ -1237,16 +884,9 @@ val = array.get(a, 5)`;
     });
 
     it('replay_stop — return to realtime', async () => {
-      const started = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      if (!started) return;
-
-      await evaluate(`${REPLAY_API}.stopReplay()`);
-      await evaluate(`${REPLAY_API}.goToRealtime()`);
-      await evaluate(`${REPLAY_API}.hideReplayToolbar()`);
-      await sleep(500);
-
-      const stoppedNow = await evaluate(wv(`${REPLAY_API}.isReplayStarted()`));
-      assert.ok(!stoppedNow, 'Replay stopped');
+      if (!opened) return;
+      assert.equal((await replayCore.stop({ _deps })).action, 'replay_stopped');
+      opened = false;
     });
   });
 

@@ -4,6 +4,21 @@
 
 这里收录 [CyberChun0329](https://github.com/CyberChun0329/tradingview-mcp) 维护的版本。原仓库 `tradesdontlie/tradingview-mcp` 截至 [`c05b8f5`](https://github.com/CyberChun0329/tradingview-mcp/commit/c05b8f5755ed8e64ea242de88ddbf46aa24d56a4) 的提交历史完整保留。日期采用 UTC，测试数量取自各版发布时的验证记录。
 
+## v1.3.0 · 未发布
+
+- 适配 Desktop 4.0 的回放组件按需加载。只读诊断区分 `not_loaded` 和 `unavailable`。启动时等待日期选择完成，单步未推进时报告错误，退出时核实回放已停止。
+- 增加可选的详细健康检查和稳定的图表标签页 ID。核验品种与周期切换，报告恢复失败，避免误截整个窗口。
+- Pine 离线分析对可能的数组越界标注行列位置。84 个工具名称及依赖集合保持不变。
+- 使用原生 Pine 编辑器并核对文档切换。逐行读取 Desktop 4 控制台，结合编译诊断和指标变化确认上图，保护未保存的编辑。桌面测试使用临时模板，只移除自己创建的绘图。
+- 回放重选日期后重新核对时钟。支持定位到最新 K 线内部。普通行情读取等待批量任务恢复图表，指标搜索和添加绑定选中的图表，兼容 Desktop 4 改名前的 EMA 名称。
+- 核验桌面标签页关闭、布局唯一匹配和回测面板最小化。自选列表优先使用完整元数据。拒绝含义不清的批量删除警报请求，操作失败时命令行返回非零状态。
+
+**候选版验证。** 代码检查、338 项离线测试、5 项在线编译样例均通过。STDIO 握手返回 1.3.0，保留全部 84 个工具名称。相比 1.2.0，`tab_switch` 可用稳定 ID 替代序号，`tv_health_check` 可传入 `detailed`。
+
+**macOS Desktop 4.0.0 实测。** 原生 Pine 样例通过错误摘要拦截和真实上图验证。回放选取两个起点，三次单步均与历史上的下一根 4 小时 K 线吻合。另测了范围、截图、标签页、临时绘图、指标参数和显隐、回测面板、1 小时与 4 小时并发读取、布局匹配及自选读取。原图视野已恢复。未修改已保存脚本、警报或自选列表，未交易，未运行完整桌面套件。Desktop 已启用自动保存。
+
+**策略限制。** 内置 MACD 策略返回 19 项指标，报告未提供品种和周期。批量模式在切换图表前拒绝该报告。单独读取仍可取得指标，并返回 `series_verified: false`。
+
 ## [v1.2.0](https://github.com/CyberChun0329/tradingview-mcp/releases/tag/v1.2.0) · Pine 源码与图表应用结果校验
 
 2026-12-31 · [提交 `c64e8e7`](https://github.com/CyberChun0329/tradingview-mcp/commit/c64e8e74d8ca9cc73834119cda8e4106b485fb5a) · [与v1.1.0比较](https://github.com/CyberChun0329/tradingview-mcp/compare/v1.1.0...v1.2.0)

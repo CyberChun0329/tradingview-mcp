@@ -10,7 +10,7 @@ import { evaluate, evaluateAsync, getClient } from '../connection.js';
 // TV renamed the right-rail button: current builds use data-name="base" with
 // aria-label "Watchlist, details, and news"; older builds used
 // data-name="base-watchlist-widget-button" / aria-label "Watchlist".
-const WL_BUTTON_JS = `(document.querySelector('[data-name="base-watchlist-widget-button"]')
+const WL_BUTTON_JS = `(document.querySelector('[data-name="base-watchlist-widget-button"], button[data-name="base"]')
   || document.querySelector('[aria-label="Watchlist, details, and news"]')
   || document.querySelector('[aria-label^="Watchlist"]'))`;
 
@@ -50,20 +50,24 @@ async function getActiveListInfo() {
     (function() {
       var panel = document.querySelector('[class*="layout__area--right"]');
       if (!panel) return null;
-      var rows = panel.querySelectorAll('[data-symbol-full]');
-      if (!rows.length) return null;
-      var row = rows[0];
-      var reactKey = Object.keys(row).find(function(k) { return k.indexOf('__reactFiber') === 0; });
-      if (!reactKey) return null;
-      var fiber = row[reactKey];
-      var count = 0;
-      while (fiber && count < 45) {
-        if (fiber.memoizedProps && fiber.memoizedProps.current && fiber.memoizedProps.current.id) {
-          var cur = fiber.memoizedProps.current;
-          return { id: cur.id, name: cur.name, symbols: cur.symbols || [] };
+      // Rows can be absent when the list is empty. Anchor each probe in the
+      // active panel, including its add button and container.
+      var candidates = Array.from(panel.querySelectorAll('[data-symbol-full], [data-name="add-symbol-button"]'));
+      candidates.push(panel);
+      for (var i = 0; i < candidates.length; i++) {
+        var node = candidates[i];
+        var reactKey = Object.keys(node).find(function(k) { return k.indexOf('__reactFiber') === 0; });
+        var fiber = reactKey && node[reactKey];
+        var count = 0;
+        while (fiber && count < 45) {
+          var cur = fiber.memoizedProps && fiber.memoizedProps.current;
+          if (cur && cur.id != null && Array.isArray(cur.symbols)
+              && cur.symbols.every(function(s) { return typeof s === 'string'; })) {
+            return { id: cur.id, name: cur.name, symbols: cur.symbols };
+          }
+          fiber = fiber.return;
+          count++;
         }
-        fiber = fiber.return;
-        count++;
       }
       return null;
     })()
@@ -105,19 +109,29 @@ export async function get() {
     })()
   `);
 
+  if (!data || data.source === 'no_container' || !Array.isArray(data.symbols)) return { success: false, error: 'Watchlist container unavailable' };
   const listInfo = await getActiveListInfo();
+  // Metadata holds the complete list even when DOM rows are virtualized.
+  const rows = new Map(data.symbols.map(row => [row.symbol, row]));
+  const symbols = listInfo ? listInfo.symbols.map(symbol => rows.get(symbol) || { symbol, last: null, change: null, change_percent: null, volume: null }) : data.symbols;
   return {
     success: true,
-    count: data?.symbols?.length || 0,
-    source: data?.source || 'unknown',
+    count: symbols.length,
+    source: listInfo ? 'list_metadata' : data.source,
     ...(listInfo && { list_id: listInfo.id, list_name: listInfo.name }),
-    symbols: data?.symbols || [],
+    symbols,
   };
 }
 
 export async function add({ symbol }) {
   const c = await getClient();
   await ensureWatchlistOpen();
+
+  const before = await getActiveListInfo();
+  if (!before) return { success: false, symbol, action: 'not_verified', error: 'Cannot read active watchlist metadata before adding' };
+  const matches = s => symbol.includes(':') ? s.toUpperCase() === symbol.toUpperCase() : s.split(':').pop().toUpperCase() === symbol.toUpperCase();
+  const existing = before.symbols.find(matches);
+  if (existing) return { success: true, symbol, added_as: existing, action: 'already_present' };
 
   const addClicked = await evaluate(`
     (function() {
@@ -141,20 +155,10 @@ export async function add({ symbol }) {
   await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Escape', code: 'Escape' });
   await new Promise(r => setTimeout(r, 400));
 
-  // Verify the row actually appeared instead of reporting blind success.
-  const bare = symbol.split(':').pop().toUpperCase();
-  const verified = await evaluate(`
-    (function() {
-      var rows = document.querySelectorAll('[class*="layout__area--right"] [data-symbol-full]');
-      for (var i = 0; i < rows.length; i++) {
-        var s = rows[i].getAttribute('data-symbol-full') || '';
-        if (s.toUpperCase() === ${JSON.stringify(symbol.toUpperCase())} || s.split(':').pop().toUpperCase() === ${JSON.stringify(bare)}) return s;
-      }
-      return null;
-    })()
-  `);
-
-  return { success: !!verified, symbol, added_as: verified, action: verified ? 'added' : 'not_verified' };
+  // Read the same list's complete metadata, not just a potentially virtualized row.
+  const after = await getActiveListInfo();
+  const verified = after && String(after.id) === String(before.id) && after.symbols.find(matches);
+  return { success: !!verified, symbol, added_as: verified || null, action: verified ? 'added' : 'not_verified' };
 }
 
 export async function addBulk({ symbols }) {
@@ -162,13 +166,14 @@ export async function addBulk({ symbols }) {
   for (const symbol of symbols) {
     try {
       const r = await add({ symbol });
-      results.push({ symbol, success: r.success, added_as: r.added_as });
+      results.push({ symbol, success: r.success, added_as: r.added_as, action: r.action });
     } catch (err) {
       results.push({ symbol, success: false, error: err.message });
     }
   }
-  const added = results.filter(r => r.success).length;
-  return { success: added > 0, added, failed: results.length - added, results };
+  const added = results.filter(r => r.success && r.action === 'added').length;
+  const failed = results.filter(r => !r.success).length;
+  return { success: results.length > 0 && failed === 0, added, failed, results };
 }
 
 export async function remove({ symbols }) {
@@ -181,14 +186,17 @@ export async function remove({ symbols }) {
   const skipped = [];
   for (const sym of symbols) {
     if (sym.includes(':')) {
-      if (listInfo.symbols.includes(sym)) toRemove.push(sym);
+      const match = listInfo.symbols.find(s => s.toUpperCase() === sym.toUpperCase());
+      if (match) toRemove.push(match);
       else skipped.push(sym);
     } else {
-      const match = listInfo.symbols.find(s => s.split(':').pop().toUpperCase() === sym.toUpperCase());
-      if (match) toRemove.push(match);
+      const matches = listInfo.symbols.filter(s => s.split(':').pop().toUpperCase() === sym.toUpperCase());
+      if (matches.length === 1) toRemove.push(matches[0]);
       else skipped.push(sym);
     }
   }
+  const unique = [...new Set(toRemove)];
+  toRemove.splice(0, toRemove.length, ...unique);
   if (!toRemove.length) {
     return { success: false, removed: [], skipped, error: 'No matching symbols in the active watchlist' };
   }
@@ -215,24 +223,22 @@ export async function remove({ symbols }) {
   await new Promise(r => setTimeout(r, 400));
   await evaluate(`(function() { var btn = ${WL_BUTTON_JS}; if (btn) btn.click(); })()`);
 
-  let stillPresent = toRemove;
+  // Require complete metadata from the same list after remount.
+  let after = null;
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 500));
-    stillPresent = await evaluate(`
-      (function() {
-        var rows = document.querySelectorAll('[class*="layout__area--right"] [data-symbol-full]');
-        var present = {};
-        for (var i = 0; i < rows.length; i++) present[rows[i].getAttribute('data-symbol-full')] = true;
-        return ${JSON.stringify(toRemove)}.filter(function(s) { return present[s]; });
-      })()
-    `) || [];
-    if (stillPresent.length === 0) break;
+    after = await getActiveListInfo();
+    if (after && String(after.id) === String(listInfo.id) && Array.isArray(after.symbols)
+        && !toRemove.some(s => after.symbols.includes(s))) break;
   }
-
+  const valid = after && String(after.id) === String(listInfo.id) && Array.isArray(after.symbols);
+  const removed = valid ? toRemove.filter(s => !after.symbols.includes(s)) : [];
+  const remaining = valid ? toRemove.filter(s => after.symbols.includes(s)) : toRemove;
+  const verified = !!valid && remaining.length === 0;
   return {
-    success: true, removed: toRemove, skipped,
-    verified: stillPresent.length === 0,
+    success: verified && skipped.length === 0, removed, remaining, skipped, verified,
+    ...(!verified && { error: 'Removal could not be fully verified' }),
     list_id: listInfo.id, list_name: listInfo.name, api: 'rest',
   };
 }

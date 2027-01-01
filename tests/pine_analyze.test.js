@@ -31,13 +31,12 @@ val = array.get(a, 5)` }).diagnostics;
     assert.ok(diags[0].message.includes('size is 3'));
   });
 
-  it('array.get negative index', () => {
+  it('v6 negative index within bounds is valid', () => {
     const diags = analyze({ source: `//@version=6
 indicator("Test")
 a = array.from(1, 2)
 val = array.get(a, -1)` }).diagnostics;
-    assert.equal(diags.length, 1);
-    assert.equal(diags[0].severity, 'error');
+    assert.equal(diags.length, 0);
   });
 
   it('array.set out of bounds', () => {
@@ -133,4 +132,60 @@ strategy.entry("Long", strategy.long)` }).diagnostics;
     assert.ok(errors.length >= 2, 'Should have OOB error + strategy error');
     assert.ok(warnings.length >= 1, 'Should have empty array warning');
   });
+  it('handles negative bounds by version, including empty arrays and set', () => {
+    for (const method of ['get', 'set']) {
+      for (const [version, index, expected] of [[6, -2, 0], [6, -3, 1], [5, -1, 1]]) {
+        const result = analyze({ source: `//@version=${version}\na = array.from(1, 2)\narray.${method}(a, ${index}${method === 'set' ? ', 0' : ''})` });
+        assert.equal(result.issue_count, expected);
+      }
+    }
+    assert.equal(analyze({ source: '//@version=6\na = array.new_float(0)\nx = array.get(a, -1)' }).issue_count, 1);
+  });
+
+  it('ignores comments, strings, and dynamic index expressions', () => {
+    const result = analyze({ source: `//@version=6
+a = array.from(1, 2)
+// array.get(a, 9)
+x = "array.get(a, 9) strategy.entry(foo)"
+y = array.get(a, 2 - 1)
+z = array.get(a, 2.5)` });
+    assert.equal(result.issue_count, 0);
+  });
+
+  it('counts nested and quoted array.from arguments and reports exact position', () => {
+    const result = analyze({ source: `//@version=6
+a = array.from(math.max(1, 2), "x,y")
+x = array.get(a, 2)` });
+    assert.equal(result.issue_count, 1);
+    assert.equal(result.diagnostics[0].line, 3);
+    assert.equal(result.diagnostics[0].column, 5);
+    assert.match(result.diagnostics[0].message, /size is 2/);
+  });
+
+  it('recognizes typed and persistent arrays without treating reassignment as a constant', () => {
+    for (const prefix of ['var ', 'varip float[] ', 'array<float> ']) {
+      const source = prefix + 'a = array.new<float>(2)\nx = array.get(a, 2)';
+      assert.equal(analyze({ source }).issue_count, 1);
+      assert.equal(analyze({ source: source + '\na.push(3)' }).issue_count, 0);
+    }
+  });
+
+  it('does not infer sizes for dynamic constructors or mutated arrays', () => {
+    for (const source of [
+      'a = array.new_float(size)\nx = array.get(a, 8)',
+      'a = array.new_float(0)\narray.push(a, 1)\nx = a.first()',
+      'a = array.from(1)\na.push(2)\nx = array.get(a, 1)',
+      'a = array.from(1)\nb = a\narray.push(b, 2)\nx = array.get(a, 1)',
+      'a = array.from(1)\na := other\nx = array.get(a, 1)',
+    ]) assert.equal(analyze({ source }).issue_count, 0, source);
+  });
+
+  it('does not flag guarded indented operations and locates strategy use', () => {
+    const result = analyze({ source: 'a = array.new_float(0)\nif array.size(a) > 0\n    x = a.first()\n    strategy.entry("L", strategy.long)' });
+    assert.equal(result.issue_count, 1);
+    assert.equal(result.diagnostics[0].line, 4);
+    assert.equal(result.diagnostics[0].column, 5);
+    assert.match(result.note, /Limited offline heuristics/);
+  });
+
 });
